@@ -1,7 +1,8 @@
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { Audio } from "expo-av";
+import { createAudioPlayer } from "expo-audio";
 import * as ImagePicker from "expo-image-picker";
+import * as Location from "expo-location";
 import { useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -21,11 +22,27 @@ import {
   View
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import MessagesScreen from "../screens/MessagesScreen";
+import SettingsScreen from "../screens/SettingsScreen";
 import { useAuth } from "../services/context";
 import { setupNotificationListeners, setupPushNotifications } from "../services/notificationService";
 import { socketService } from "../services/socketService";
 
 const API = "https://zuno.ng/api";
+
+// ─── Format message timestamp (e.g. "2:45 PM") ────────────────────────────────
+function fmtMsgTime(dateStr: string) {
+  if (!dateStr) return "";
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return "";
+  let hours = d.getHours();
+  const minutes = d.getMinutes();
+  const ampm = hours >= 12 ? "PM" : "AM";
+  hours = hours % 12;
+  if (hours === 0) hours = 12;
+  const minStr = minutes < 10 ? `0${minutes}` : `${minutes}`;
+  return `${hours}:${minStr} ${ampm}`;
+}
 
 const SKILLS = [
   "AC Technician","Electrician","Plumber","Cleaner","Carpenter",
@@ -46,27 +63,18 @@ const LGAS = [
 // ─── Beep ─────────────────────────────────────────────────────────────────────
 async function playBeep() {
   try {
-    await Audio.setAudioModeAsync({
-      playsInSilentModeIOS: true,
-      staysActiveInBackground: true,
-    });
-    const { sound } = await Audio.Sound.createAsync(
-      { uri: "https://zuno.ng/beep.wav" },
-      { shouldPlay: true, volume: 1.0 }
+    const player = createAudioPlayer(
+      { uri: "https://zuno.ng/beep.wav" }
     );
-    sound.setOnPlaybackStatusUpdate((status) => {
-      if (status.isLoaded && status.didJustFinish) {
-        sound.unloadAsync().catch(() => {});
-      }
-    });
+    player.play();
   } catch (e) {
     console.warn("[Beep] Failed to play:", e);
   }
 }
 
 // ─── Job Alert Popup ──────────────────────────────────────────────────────────
-function JobAlertPopup({ job, onAccept, onDecline }: { job: any; onAccept: () => void; onDecline: () => void }) {
-  const [secondsLeft, setSecondsLeft] = useState(300);
+function JobAlertPopup({ job, onAccept, onDecline, isBasic, onUpgrade }: { job: any; onAccept: () => void; onDecline: () => void; isBasic?: boolean; onUpgrade?: () => void }) {
+ const [secondsLeft, setSecondsLeft] = useState(600); // 600 seconds = 10 minutes, matches server PREMIUM_WINDOW
   const scaleAnim   = useRef(new Animated.Value(0.85)).current;
   const opacityAnim = useRef(new Animated.Value(0)).current;
 
@@ -77,12 +85,18 @@ function JobAlertPopup({ job, onAccept, onDecline }: { job: any; onAccept: () =>
     ]).start();
   }, []);
 
-  useEffect(() => {
-    const t = setInterval(() => {
-      setSecondsLeft(s => { if (s <= 1) { clearInterval(t); onDecline(); return 0; } return s - 1; });
-    }, 1000);
-    return () => clearInterval(t);
-  }, []);
+ useEffect(() => {
+  const t = setInterval(() => {
+    setSecondsLeft(s => (s > 0 ? s - 1 : 0));
+  }, 1000);
+  return () => clearInterval(t);
+}, []);
+
+useEffect(() => {
+  if (secondsLeft === 0) {
+    onDecline();
+  }
+}, [secondsLeft]);
 
   const mins        = Math.floor(secondsLeft / 60);
   const secs        = secondsLeft % 60;
@@ -116,7 +130,9 @@ function JobAlertPopup({ job, onAccept, onDecline }: { job: any; onAccept: () =>
             </View>
             <View style={pp.gridCell}>
               <Text style={pp.gridLabel}>DISTANCE</Text>
-              <Text style={pp.gridValue}>{job.distance || "Nearby"}</Text>
+              <Text style={pp.gridValue}>
+                {job.distance_km != null ? `${Number(job.distance_km).toFixed(1)} km` : (job.distance || "Nearby")}
+              </Text>
             </View>
             <View style={pp.gridCell}>
               <Text style={pp.gridLabel}>BUDGET</Text>
@@ -128,9 +144,12 @@ function JobAlertPopup({ job, onAccept, onDecline }: { job: any; onAccept: () =>
             <Text style={[pp.timerText, { color: urgentColor }]}>{"  "}Expires in {timeStr}</Text>
           </View>
           <View style={pp.btnRow}>
-            <TouchableOpacity style={pp.acceptBtn} onPress={onAccept} activeOpacity={0.85}>
-              <Ionicons name="checkmark" size={18} color="#fff" />
-              <Text style={pp.acceptBtnTxt}> ACCEPT JOB</Text>
+            <TouchableOpacity
+              style={[pp.acceptBtn, isBasic && { backgroundColor: '#f97316' }]}
+              onPress={isBasic ? onUpgrade : onAccept}
+              activeOpacity={0.85}>
+              <Ionicons name={isBasic ? "lock-closed" : "checkmark"} size={18} color="#fff" />
+              <Text style={pp.acceptBtnTxt}>{isBasic ? ' UPGRADE TO ACCEPT' : ' ACCEPT JOB'}</Text>
             </TouchableOpacity>
             <TouchableOpacity style={pp.declineBtn} onPress={onDecline} activeOpacity={0.85}>
               <Ionicons name="close" size={16} color="#ef4444" />
@@ -144,8 +163,8 @@ function JobAlertPopup({ job, onAccept, onDecline }: { job: any; onAccept: () =>
 }
 
 // ─── Accepted Job Card ────────────────────────────────────────────────────────
-function AcceptedJobCard({ clientName, phone, jobTitle, onDismiss }: {
-  clientName: string; phone: string; jobTitle: string; onDismiss: () => void;
+function AcceptedJobCard({ clientName, phone, jobTitle, onDismiss, onChat }: {
+  clientName: string; phone: string; jobTitle: string; onDismiss: () => void; onChat: () => void;
 }) {
   const [minutesLeft, setMinutesLeft] = useState(60);
 
@@ -178,10 +197,9 @@ function AcceptedJobCard({ clientName, phone, jobTitle, onDismiss }: {
         <Text style={ac.phoneNum}>{phone}</Text>
         <Text style={ac.tapHint}>Tap to call</Text>
       </TouchableOpacity>
-      <TouchableOpacity style={ac.waRow} onPress={() => Linking.openURL(waLink)}>
-        <Text style={ac.waEmoji}>💬</Text>
-        <Text style={ac.waTxt}>Message on WhatsApp</Text>
-        <Ionicons name="arrow-forward" size={14} color="#25D366" />
+      <TouchableOpacity style={ac.chatBtn} onPress={onChat}>
+        <Ionicons name="chatbubble-ellipses" size={20} color="#fff" />
+        <Text style={ac.chatBtnTxt}>Chat with Client</Text>
       </TouchableOpacity>
       <View style={ac.timerRow}>
         <Ionicons name="time-outline" size={12} color="#555" />
@@ -292,6 +310,63 @@ function SupportMenu({ visible, onClose, onLiveChat }: {
   );
 }
 
+// ─── Right-side Nav Drawer (hamburger menu) ───────────────────────────────────
+function NavDrawer({ visible, onClose, onNotifications, onProfile, onSupport, onPremiumPlan, onSettings, onLogout }: {
+  visible: boolean; onClose: () => void; onNotifications: () => void; onProfile: () => void;
+  onSupport: () => void; onPremiumPlan: () => void; onSettings: () => void; onLogout: () => void;
+}) {
+  const topItems = [
+    { icon: "notifications-outline" as const, label: "Notifications", action: onNotifications },
+    { icon: "person-outline"        as const, label: "Profile",       action: onProfile },
+    { icon: "help-buoy-outline"     as const, label: "Support",       action: onSupport },
+  ];
+  const midItems = [
+    { icon: "diamond-outline"  as const, label: "Premium Plan", action: onPremiumPlan },
+    { icon: "settings-outline" as const, label: "Settings",     action: onSettings },
+  ];
+
+  return (
+    <Modal visible={visible} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+      <View style={StyleSheet.absoluteFill}>
+        <TouchableOpacity activeOpacity={1} style={nd.overlay} onPress={onClose} />
+        <View style={nd.drawer}>
+          <View style={nd.header}>
+            <Text style={nd.title}>Menu</Text>
+            <TouchableOpacity onPress={onClose} style={nd.closeBtn}>
+              <Ionicons name="close" size={20} color="#fff" />
+            </TouchableOpacity>
+          </View>
+
+          <View>
+            {topItems.map(item => (
+              <TouchableOpacity key={item.label} style={nd.item} activeOpacity={0.7} onPress={item.action}>
+                <View style={nd.iconWrap}><Ionicons name={item.icon} size={18} color="#f97316" /></View>
+                <Text style={nd.itemLabel}>{item.label}</Text>
+                <Ionicons name="chevron-forward" size={16} color="#4B5563" />
+              </TouchableOpacity>
+            ))}
+          </View>
+          <View style={nd.divider} />
+          <View>
+            {midItems.map(item => (
+              <TouchableOpacity key={item.label} style={nd.item} activeOpacity={0.7} onPress={item.action}>
+                <View style={nd.iconWrap}><Ionicons name={item.icon} size={18} color="#f97316" /></View>
+                <Text style={nd.itemLabel}>{item.label}</Text>
+                <Ionicons name="chevron-forward" size={16} color="#4B5563" />
+              </TouchableOpacity>
+            ))}
+          </View>
+          <View style={nd.divider} />
+          <TouchableOpacity style={nd.item} activeOpacity={0.7} onPress={onLogout}>
+            <View style={[nd.iconWrap, nd.iconWrapDanger]}><Ionicons name="log-out-outline" size={18} color="#EF4444" /></View>
+            <Text style={[nd.itemLabel, nd.itemLabelDanger]}>Logout</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 // ─── Active Job Warning Modal ─────────────────────────────────────────────────
 function ActiveJobWarningModal({ visible, onStayOffline, onGoOnline }: {
   visible: boolean; onStayOffline: () => void; onGoOnline: () => void;
@@ -320,6 +395,96 @@ function ActiveJobWarningModal({ visible, onStayOffline, onGoOnline }: {
   );
 }
 
+// ─── Missed Job Card ─────────────────────────────────────────────────────────
+const CARD_COLORS = ['#FF6B00','#9B59B6','#00BCD4','#E91E63','#4CAF50'];
+function timeAgo(dateStr: string) {
+  const diff = Date.now() - new Date(dateStr).getTime();
+  const h = Math.floor(diff / 3600000);
+  const m = Math.floor(diff / 60000);
+  if (h >= 1) return `${h}h ago`;
+  if (m >= 1) return `${m}m ago`;
+  return 'Just now';
+}
+function MissedJobCard({ job, isBasic, onTap }: { job: any; isBasic: boolean; onTap: () => void }) {
+  const accent = CARD_COLORS[(job.id || 0) % CARD_COLORS.length];
+  return (
+    <TouchableOpacity
+      activeOpacity={isBasic ? 0.75 : 1}
+      onPress={isBasic ? onTap : undefined}
+      style={[mj.card, { borderLeftColor: accent }]}
+    >
+      <View style={mj.cardTop}>
+        <View style={[mj.skillIcon, { backgroundColor: accent + '22', borderColor: accent + '44' }]}>
+          <Text style={mj.skillEmoji}>🔧</Text>
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={mj.skillName}>{job.skill || job.job_category || 'Artisan Job'}</Text>
+          <Text style={mj.jobType}>Artisan Job</Text>
+        </View>
+        <View style={mj.missedBadge}>
+          <Text style={mj.missedBadgeTxt}>● MISSED</Text>
+        </View>
+      </View>
+      <View style={mj.cardDetails}>
+        <Text style={mj.detailRow}>📍 <Text style={mj.detailArea}>{job.area || job.job_lga || ''}</Text></Text>
+        <Text style={mj.detailRow}>🏠 <Text style={mj.detailAddress}>{job.shortAddress || job.job_location || ''}</Text></Text>
+      </View>
+      <View style={mj.cardBottom}>
+        <View style={mj.budgetPill}>
+          <Text style={mj.budgetTxt}>💰 ₦{Number(job.budget || job.job_budget || 0).toLocaleString()}+</Text>
+        </View>
+        <Text style={mj.timeTxt}>🕒 {timeAgo(job.missedAt || job.createdAt || new Date().toISOString())}</Text>
+      </View>
+      {isBasic && (
+        <View style={mj.cardCta}>
+          <Text style={mj.ctaHint}>Tap to unlock jobs like this</Text>
+          <View style={mj.ctaBadge}><Text style={mj.ctaBadgeTxt}>Upgrade ⚡</Text></View>
+        </View>
+      )}
+    </TouchableOpacity>
+  );
+}
+
+// ─── Upgrade Bottom Sheet ─────────────────────────────────────────────────────
+function UpgradeBottomSheet({ job, onClose, onUpgrade }: { job: any; onClose: () => void; onUpgrade: () => void }) {
+  return (
+    <Modal transparent animationType="slide" onRequestClose={onClose}>
+      <TouchableOpacity style={mj.sheetOverlay} activeOpacity={1} onPress={onClose}>
+        <View style={mj.sheet}>
+          <View style={mj.sheetHandle} />
+          <Text style={mj.sheetEmoji}>⚡</Text>
+          <Text style={mj.sheetTitle}>You're missing real money</Text>
+          <Text style={mj.sheetSub}>
+            This {job?.skill || 'artisan'} job paid{' '}
+            <Text style={{ color: '#FFB800', fontWeight: '700' }}>
+              ₦{Number(job?.budget || 0).toLocaleString()}+
+            </Text>. Pro artisans got it instantly. You didn't.
+          </Text>
+          <View style={mj.featureList}>
+            {[
+              'Receive all job alerts instantly',
+              'Priority over Basic artisans',
+              'Unlimited job notifications',
+              '24/7 real-time dispatch',
+            ].map((f, i) => (
+              <View key={i} style={mj.featureRow}>
+                <View style={mj.featureCheck}><Text style={{ color: '#22c55e', fontSize: 12 }}>✓</Text></View>
+                <Text style={mj.featureTxt}>{f}</Text>
+              </View>
+            ))}
+          </View>
+          <TouchableOpacity style={mj.upgradeBtn} onPress={onUpgrade} activeOpacity={0.85}>
+            <Text style={mj.upgradeBtnTxt}>Upgrade to Pro Now ⚡</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={mj.laterBtn} onPress={onClose}>
+            <Text style={mj.laterTxt}>Maybe later</Text>
+          </TouchableOpacity>
+        </View>
+      </TouchableOpacity>
+    </Modal>
+  );
+}
+
 // ─── Artisan Dashboard ────────────────────────────────────────────────────────
 function ArtisanDashboard({ artisan, token }: any) {
   const insets = useSafeAreaInsets();
@@ -334,14 +499,64 @@ function ArtisanDashboard({ artisan, token }: any) {
   const [togglingOnline,   setTogglingOnline]   = useState(false);
   const [pendingJob,       setPendingJob]       = useState<any | null>(null);
   const [acceptedInfo,     setAcceptedInfo]     = useState<any | null>(null);
+  const [chatRoom,         setChatRoom]         = useState<string>("");
   const [showBell,         setShowBell]         = useState(false);
   const [showSupportMenu,  setShowSupportMenu]  = useState(false);
+  const [showDrawer,       setShowDrawer]       = useState(false);
+  const [showMessages,     setShowMessages]     = useState(false);
+  const [messagesAutoRoom, setMessagesAutoRoom] = useState<string | null>(null);
+  const [showSettings,     setShowSettings]     = useState(false);
   const [activeSnooze,     setActiveSnooze]     = useState<number | null>(null);
   const [showActiveJobWarn, setShowActiveJobWarn] = useState(false);
+  const [missedJobs,       setMissedJobs]       = useState<any[]>([]);
+  const [missedTotal,      setMissedTotal]      = useState(0);
+  const [missedEarnings,   setMissedEarnings]   = useState(0);
+  const [showUpgradeSheet, setShowUpgradeSheet] = useState(false);
+  const [selectedMissedJob,setSelectedMissedJob]= useState<any>(null);
+  const [locationGranted, setLocationGranted] = useState<boolean | null>(null);
+  const [locationBlocked, setLocationBlocked] = useState(false);
 
   const beepInterval = useRef<ReturnType<typeof setInterval> | null>(null);
   const snoozeTimer  = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seenJobIds   = useRef<Set<string>>(new Set());
+
+  const locationInterval = useRef<ReturnType<typeof setInterval> | null>(null);
+
+const captureAndSendLocation = async () => {
+  try {
+    const result = await Location.requestForegroundPermissionsAsync();
+    if (result.status !== "granted") {
+      setLocationGranted(false);
+      setLocationBlocked(!result.canAskAgain);
+      return;
+    }
+    setLocationGranted(true);
+    setLocationBlocked(false);
+    const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+    await fetch(`${API}/artisan/location`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+    });
+  } catch (e) {
+    console.warn("[Location] capture failed:", e);
+  }
+};
+
+useEffect(() => {
+    captureAndSendLocation();
+  }, []);
+
+  useEffect(() => {
+    if (online) {
+      captureAndSendLocation();
+      locationInterval.current = setInterval(captureAndSendLocation, 5 * 60 * 1000);
+    } else if (locationInterval.current) {
+      clearInterval(locationInterval.current);
+      locationInterval.current = null;
+    }
+    return () => { if (locationInterval.current) clearInterval(locationInterval.current); };
+  }, [online]);
 
   const stopBeep = () => {
     if (beepInterval.current) { clearInterval(beepInterval.current); beepInterval.current = null; }
@@ -365,11 +580,39 @@ function ArtisanDashboard({ artisan, token }: any) {
     });
 
     fetchAlerts();
+    fetchMissedJobs();
     setupPushNotifications(token).catch(() => {});
     const removeSub = setupNotificationListeners((_jobId: any) => { fetchAlerts(); });
 
+    // ── job_taken: another artisan accepted — stop beep and dismiss popup ──
+    const unsubJobTaken = socketService.onJobTaken((data: any) => {
+      const takenJobId = String(data.job_id || data.id || "");
+      setPendingJob(prev => {
+        if (!prev) return prev;
+        const pendingJobId = String(prev.job_id || prev.id || "");
+        if (!takenJobId || takenJobId === pendingJobId) {
+          stopBeep();
+          return null; // dismiss popup
+        }
+        return prev;
+      });
+      // Also refresh alerts list
+      fetchAlerts();
+    });
+
+    // ── missedJobAdded: real-time counter update ──────────────────────────
+    const unsubMissedJob = socketService.onMissedJobAdded((data: any) => {
+      setMissedTotal(data.totalMissedJobs   || 0);
+      setMissedEarnings(data.potentialEarnings || 0);
+      if (data.missedJob) {
+        setMissedJobs(prev => [data.missedJob, ...prev].slice(0, 20));
+      }
+    });
+
     return () => {
+      unsubMissedJob();
       unsubJobAlert();
+      unsubJobTaken();
       removeSub();
       stopBeep();
       if (snoozeTimer.current) clearTimeout(snoozeTimer.current);
@@ -385,6 +628,21 @@ function ArtisanDashboard({ artisan, token }: any) {
       else if (Array.isArray(data.jobs)) jobs = data.jobs;
       else if (Array.isArray(data))      jobs = data;
       setAlerts(jobs);
+    } catch {}
+  };
+
+  const fetchMissedJobs = async () => {
+    if (!artisan?.id) return;
+    try {
+      const res  = await fetch(`${API}/jobs/missed/${artisan.id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data.success) {
+        setMissedJobs(data.jobs     || []);
+        setMissedTotal(data.totalMissedJobs  || 0);
+        setMissedEarnings(data.potentialEarnings || 0);
+      }
     } catch {}
   };
 
@@ -404,6 +662,7 @@ function ArtisanDashboard({ artisan, token }: any) {
           phone:      data.client?.phone     || data.phone       || "",
           jobTitle:   pendingJob.category    || pendingJob.title || "Job",
         });
+        setChatRoom(`job_${jobId}`);
         setOnline(false);
         setActiveSnooze(null);
         socketService.emitToggle(artisan.id, 0);
@@ -419,7 +678,17 @@ function ArtisanDashboard({ artisan, token }: any) {
     setPendingJob(null);
   };
 
-  const handleDecline = () => { stopBeep(); setPendingJob(null); };
+  const handleDecline = () => {
+    stopBeep();
+    if (pendingJob) {
+      const jobId = pendingJob.job_id || pendingJob.id;
+      fetch(`${API}/artisan/jobs/${jobId}/decline`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    setPendingJob(null);
+  };
 
   const toggleOnline = async (val: boolean) => {
     if (val) {
@@ -470,18 +739,82 @@ function ArtisanDashboard({ artisan, token }: any) {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([fetchAlerts(), refreshArtisanData()]);
+    await Promise.all([fetchAlerts(), fetchMissedJobs(), refreshArtisanData()]);
     setRefreshing(false);
   };
 
-  const photoUri      = artisan?.profile_photo || artisan?.photo || null;
+  const isBasic    = !artisan?.subscription_plan || artisan.subscription_plan === 'basic';
+  const photoUri   = artisan?.profile_photo || artisan?.photo || null;
   const unreadCount   = alerts.filter((a: any) => a.status === "pending" || !a.read).length;
   const topBarPadding = insets.top + 12;
 
+  // An active-job conversation, synthesized locally so it shows up in the
+  // Messages list even before/without a dedicated backend conversations record.
+  const activeJobConversation = acceptedInfo && chatRoom ? {
+    id: chatRoom,
+    room: chatRoom,
+    customer_name: acceptedInfo.clientName,
+    customer_photo: null,
+    job_category: acceptedInfo.jobTitle,
+    job_location: artisan?.lga || "Lagos",
+    last_message: "",
+    last_message_time: new Date().toISOString(),
+    unread_count: 0,
+    status: "active" as const,
+    online: true,
+  } : null;
+
+if (locationGranted === null) {
+    return (
+      <View style={[d.root, { alignItems: "center", justifyContent: "center" }]}>
+        <StatusBar barStyle="light-content" />
+        <ActivityIndicator color="#f97316" size="large" />
+        <Text style={{ color: "#888", marginTop: 16, fontSize: 14 }}>Checking location access...</Text>
+      </View>
+    );
+  }
+
+ if (locationGranted === false) {
+    return (
+      <View style={[d.root, { alignItems: "center", justifyContent: "center", padding: 28 }]}>
+        <StatusBar barStyle="light-content" />
+        <Ionicons name="location" size={64} color="#f97316" />
+        <Text style={{ color: "#fff", fontSize: 20, fontWeight: "800", marginTop: 20, textAlign: "center" }}>
+          Location Required
+        </Text>
+        <Text style={{ color: "#888", fontSize: 14, marginTop: 10, textAlign: "center", lineHeight: 20 }}>
+          {locationBlocked
+            ? "Location access is turned off in your phone settings. Please enable it there to continue using Zuno."
+            : "Zuno needs your location to match you with nearby jobs and show customers how far away you are. Please enable location access to continue."}
+        </Text>
+        <TouchableOpacity
+          style={{ backgroundColor: "#f97316", borderRadius: 14, paddingVertical: 16, paddingHorizontal: 32, marginTop: 28 }}
+          onPress={locationBlocked ? () => Linking.openSettings() : captureAndSendLocation}
+          activeOpacity={0.85}>
+          <Text style={{ color: "#fff", fontWeight: "800", fontSize: 16 }}>
+            {locationBlocked ? "Open Settings" : "Enable Location"}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
   return (
     <View style={d.root}>
       <StatusBar barStyle="light-content" backgroundColor="#f97316" translucent />
-      {pendingJob && <JobAlertPopup job={pendingJob} onAccept={handleAccept} onDecline={handleDecline} />}
+      {pendingJob && (
+        <JobAlertPopup
+          job={pendingJob}
+          onAccept={handleAccept}
+          onDecline={handleDecline}
+          isBasic={isBasic}
+          onUpgrade={() => {
+            stopBeep();
+            setPendingJob(null);
+            setSelectedMissedJob(pendingJob);
+            setShowUpgradeSheet(true);
+          }}
+        />
+      )}
       {showBell   && <NotificationBell alerts={alerts} onClose={() => setShowBell(false)} />}
       <SupportMenu visible={showSupportMenu} onClose={() => setShowSupportMenu(false)} onLiveChat={() => router.push("/support")} />
       <ActiveJobWarningModal
@@ -493,31 +826,56 @@ function ArtisanDashboard({ artisan, token }: any) {
           _doToggleOnline(true);
         }}
       />
+      {showUpgradeSheet && selectedMissedJob && (
+        <UpgradeBottomSheet
+          job={selectedMissedJob}
+          onClose={() => setShowUpgradeSheet(false)}
+          onUpgrade={() => { setShowUpgradeSheet(false); router.push('/plans'); }}
+        />
+      )}
       <View style={[d.topBar, { paddingTop: topBarPadding }]}>
-        <View style={d.topBarLeft}>
-          <Text style={d.topBarBrand}>Zuno</Text>
-          <TouchableOpacity style={d.supportBtn} onPress={() => setShowSupportMenu(true)} activeOpacity={0.75}>
-            <Ionicons name="chatbubble-ellipses" size={18} color="#f97316" />
-            <Text style={d.supportBtnTxt}>Support ▾</Text>
-          </TouchableOpacity>
-        </View>
-        <View style={d.topBarRight}>
-          <TouchableOpacity style={d.bellBox} onPress={() => setShowBell(true)}>
-            <Ionicons name="notifications-outline" size={22} color="#fff" />
+        <Text style={d.topBarBrand}>Zuno</Text>
+        <TouchableOpacity
+          style={d.chatBtnWrap}
+          activeOpacity={0.85}
+          onPress={() => { setMessagesAutoRoom(null); setShowMessages(true); }}
+        >
+          <View style={d.chatBtn}>
+            <Ionicons name="chatbubble-ellipses" size={16} color="#fff" />
+            <Text style={d.chatBtnTxt}>Chat</Text>
             {unreadCount > 0 && (
-              <View style={d.bellBadge}>
-                <Text style={d.bellBadgeTxt}>{unreadCount > 9 ? "9+" : unreadCount}</Text>
+              <View style={d.chatBadge}>
+                <Text style={d.chatBadgeTxt}>{unreadCount > 99 ? "99+" : unreadCount}</Text>
               </View>
             )}
-          </TouchableOpacity>
-          <View style={d.avatarBox}>
-            {photoUri
-              ? <Image source={{ uri: photoUri }} style={d.avatarImg} />
-              : <Text style={d.avatarInitial}>{(artisan?.full_name || "A")[0].toUpperCase()}</Text>
-            }
           </View>
-        </View>
+        </TouchableOpacity>
+        <View style={{ flex: 1 }} />
+        <TouchableOpacity style={d.menuBtn} onPress={() => setShowDrawer(true)} activeOpacity={0.8}>
+          <Ionicons name="menu" size={22} color="#fff" />
+        </TouchableOpacity>
       </View>
+      <NavDrawer
+        visible={showDrawer}
+        onClose={() => setShowDrawer(false)}
+        onNotifications={() => { setShowDrawer(false); setShowBell(true); }}
+        onProfile={() => { setShowDrawer(false); router.push("/profile"); }}
+        onSupport={() => { setShowDrawer(false); setShowSupportMenu(true); }}
+        onPremiumPlan={() => { setShowDrawer(false); router.push("/plans"); }}
+        onSettings={() => { setShowDrawer(false); setShowSettings(true); }}
+        onLogout={() => { setShowDrawer(false); /* TODO: wire to your real logout, e.g. logoutArtisan() from useAuth() */ }}
+      />
+      <MessagesScreen
+        visible={showMessages}
+        onClose={() => { setShowMessages(false); setMessagesAutoRoom(null); }}
+        injectedConversation={activeJobConversation}
+        autoOpenRoom={messagesAutoRoom}
+      />
+      <SettingsScreen
+        visible={showSettings}
+        onClose={() => setShowSettings(false)}
+        onLogout={() => { setShowSettings(false); /* TODO: wire to your real logout, e.g. logoutArtisan() from useAuth() */ }}
+      />
       <ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: 40 }}
@@ -528,6 +886,7 @@ function ArtisanDashboard({ artisan, token }: any) {
             phone={acceptedInfo.phone}
             jobTitle={acceptedInfo.jobTitle}
             onDismiss={() => setAcceptedInfo(null)}
+            onChat={() => { setMessagesAutoRoom(chatRoom); setShowMessages(true); }}
           />
         )}
         <View style={d.greetCard}>
@@ -618,6 +977,71 @@ function ArtisanDashboard({ artisan, token }: any) {
             </View>
           ))}
         </View>
+
+        {/* ── MISSED JOBS SECTION ─────────────────────────────────────────── */}
+        <View style={[d.section, { paddingBottom: 20 }]}>
+          <View style={d.sectionRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Text style={d.sectionTitle}>Missed Jobs</Text>
+              {missedTotal > 0 && (
+                <View style={mj.badge}>
+                  <Text style={mj.badgeTxt}>{missedTotal}</Text>
+                </View>
+              )}
+            </View>
+            <Text style={mj.timeLabel}>Last 24 hours</Text>
+          </View>
+
+          {missedTotal > 0 && (
+            <View style={mj.counterBanner}>
+              <View style={mj.counterTop}>
+                <Text style={mj.fireEmoji}>🔥</Text>
+                <Text style={mj.counterText}>
+                  You missed{' '}
+                  <Text style={mj.counterNum}>{missedTotal}</Text>
+                  {' '}job{missedTotal !== 1 ? 's' : ''} today
+                </Text>
+              </View>
+              <View style={mj.earningsRow}>
+                <Text style={mj.moneyEmoji}>💰</Text>
+                <Text style={mj.earningsText}>
+                  ₦{missedEarnings.toLocaleString()}+ passed you by
+                </Text>
+              </View>
+              {isBasic && (
+                <View style={mj.proLine}>
+                  <Text style={mj.proLineEmoji}>⚡</Text>
+                  <Text style={mj.proLineTxt}>
+                    Pro artisans got paid for all {missedTotal} of these
+                  </Text>
+                </View>
+              )}
+            </View>
+          )}
+
+          {missedJobs.length === 0 ? (
+            <View style={d.emptyBox}>
+              <Text style={d.emptyEmoji}>✅</Text>
+              <Text style={d.emptyText}>
+                No missed jobs in the last 24 hours.{' '}Stay online to keep it that way!
+              </Text>
+            </View>
+          ) : (
+            <>
+              {missedJobs.slice(0, 5).map((job: any, i: number) => (
+                <MissedJobCard
+                  key={job.id ?? i}
+                  job={job}
+                  isBasic={isBasic}
+                  onTap={() => { setSelectedMissedJob(job); setShowUpgradeSheet(true); }}
+                />
+              ))}
+              {missedJobs.length > 5 && (
+                <Text style={mj.moreTxt}>+ {missedJobs.length - 5} more missed jobs</Text>
+              )}
+            </>
+          )}
+        </View>
       </ScrollView>
     </View>
   );
@@ -628,7 +1052,7 @@ export default function ArtisanScreen() {
   const { loginArtisan, artisanToken, artisanData } = useAuth();
   const [tab,           setTab]           = useState<"register" | "login">("register");
   const [regStep,       setRegStep]       = useState<1 | 2 | 3>(1);
-  const [form,          setForm]          = useState({ name: "", phone: "", email: "", skill: "", lga: "", password: "" });
+  const [form,          setForm]          = useState({ name: "", phone: "", email: "", skill: "", lga: "", address: "", experience: "", password: "" });
   const [loginForm,     setLoginForm]     = useState({ email: "", password: "" });
   const [loading,       setLoading]       = useState(false);
   const [message,       setMessage]       = useState("");
@@ -645,7 +1069,7 @@ export default function ArtisanScreen() {
 
   // ── Step 1 → Step 2 ──────────────────────────────────────────────────────
   const goToStep2 = () => {
-    if (!form.name || !form.phone || !form.email || !form.skill || !form.lga || !form.password) {
+    if (!form.name || !form.phone || !form.email || !form.skill || !form.lga || !form.address || !form.experience || !form.password) {
       setMessage("Please fill all required fields."); setMsgOk(false); return;
     }
     if (form.password.length < 6) {
@@ -665,19 +1089,44 @@ export default function ArtisanScreen() {
     setMessage(""); setRegStep(3);
   };
 
+  // ── Convert blob URI to base64 (needed for web) ──────────────────────────
+  const blobUriToBase64 = async (uri: string): Promise<string> => {
+    if (!uri.startsWith("blob:")) return "";
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.onload = () => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const result = reader.result as string;
+          resolve(result.split(",")[1] || "");
+        };
+        reader.readAsDataURL(xhr.response);
+      };
+      xhr.open("GET", uri);
+      xhr.responseType = "blob";
+      xhr.send();
+    });
+  };
+
   // ── Pick profile photo ────────────────────────────────────────────────────
   const pickProfilePhoto = async () => {
-    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (status !== "granted") { setMessage("Camera roll permission needed."); setMsgOk(false); return; }
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      allowsEditing: true, aspect: [1, 1], quality: 0.8,
-    });
-    if (!result.canceled && result.assets[0]) {
-      setProfilePhoto(result.assets[0]);
-      setMessage("");
+  const { status } = await ImagePicker.requestCameraPermissionsAsync();
+  if (status !== "granted") { setMessage("Camera permission is required to take your profile photo."); setMsgOk(false); return; }
+  const result = await ImagePicker.launchCameraAsync({
+    allowsEditing: true, aspect: [1, 1], quality: 0.6, base64: true, cameraType: ImagePicker.CameraType.front,
+  });
+  if (!result.canceled && result.assets[0]) {
+    const asset = result.assets[0];
+    // On web, base64 may be null — convert from blob URI
+    if (!asset.base64 && asset.uri?.startsWith("blob:")) {
+      const b64 = await blobUriToBase64(asset.uri);
+      setProfilePhoto({ ...asset, base64: b64 });
+    } else {
+      setProfilePhoto(asset);
     }
-  };
+    setMessage("");
+  }
+};
 
   // ── Pick work photos ──────────────────────────────────────────────────────
   const pickWorkPhotos = async () => {
@@ -686,11 +1135,19 @@ export default function ArtisanScreen() {
     if (status !== "granted") { setMessage("Camera roll permission needed."); setMsgOk(false); return; }
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      allowsMultipleSelection: true, quality: 0.8,
+      allowsMultipleSelection: true, quality: 0.6, base64: true,
     });
     if (!result.canceled) {
       const remaining = 10 - workPhotos.length;
-      setWorkPhotos(prev => [...prev, ...result.assets.slice(0, remaining)]);
+      const assets = result.assets.slice(0, remaining);
+      const processed = await Promise.all(assets.map(async (asset) => {
+        if (!asset.base64 && asset.uri?.startsWith("blob:")) {
+          const b64 = await blobUriToBase64(asset.uri);
+          return { ...asset, base64: b64 };
+        }
+        return asset;
+      }));
+      setWorkPhotos(prev => [...prev, ...processed]);
     }
   };
 
@@ -701,24 +1158,29 @@ export default function ArtisanScreen() {
     }
     setLoading(true); setMessage("");
     try {
-      const formData = new FormData();
-      formData.append("full_name", form.name);
-      formData.append("phone",     form.phone);
-      formData.append("email",     form.email);
-      formData.append("password",  form.password);
-      formData.append("category",  form.skill);
-      formData.append("lga",       form.lga);
+      // Use base64 from ImagePicker directly (no extra package needed)
+      const payload = {
+        full_name:         form.name,
+        phone:             form.phone,
+        email:             form.email,
+        password:          form.password,
+        category:          form.skill,
+        lga:               form.lga,
+        address:           form.address,
+        years_experience:  parseInt(form.experience, 10) || 0,
+        profile_photo_b64: profilePhoto?.base64 || null,
+        profile_photo_ext: profilePhoto?.uri?.split(".").pop()?.toLowerCase() || "jpg",
+        work_photos_b64:   workPhotos.map(p => ({
+          data: p.base64 || "",
+          ext:  p.uri?.split(".").pop()?.toLowerCase() || "jpg",
+        })),
+      };
 
-      if (profilePhoto) {
-        const ext = profilePhoto.uri.split(".").pop() || "jpg";
-        formData.append("profile_photo", { uri: profilePhoto.uri, name: `profile.${ext}`, type: `image/${ext}` } as any);
-      }
-      workPhotos.forEach((photo, i) => {
-        const ext = photo.uri.split(".").pop() || "jpg";
-        formData.append("work_photos", { uri: photo.uri, name: `work_${i}.${ext}`, type: `image/${ext}` } as any);
+      const res  = await fetch(`${API}/artisan/register-app`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
       });
-
-      const res  = await fetch(`${API}/artisan/register`, { method: "POST", body: formData });
       const data = await res.json();
 
       if (data.success) {
@@ -728,7 +1190,7 @@ export default function ArtisanScreen() {
         setRegStep(1);
         setProfilePhoto(null);
         setWorkPhotos([]);
-        setForm({ name: "", phone: "", email: "", skill: "", lga: "", password: "" });
+        setForm({ name: "", phone: "", email: "", skill: "", lga: "", address: "", experience: "", password: "" });
         setTermsAccepted(false);
       } else {
         setMessage(data.message || "Registration failed. Please try again.");
@@ -870,6 +1332,28 @@ export default function ArtisanScreen() {
                       </TouchableOpacity>
                     </View>
                   </View>
+
+                  {/* ── House Address ── */}
+                  <Text style={s.fieldLabel}>HOUSE ADDRESS</Text>
+                  <TextInput
+                    style={s.input}
+                    placeholder="Your house or shop address"
+                    placeholderTextColor="#aaa"
+                    value={form.address}
+                    onChangeText={v => setForm({ ...form, address: v })}
+                  />
+
+                  {/* ── Years of Experience ── */}
+                  <Text style={s.fieldLabel}>YEARS OF EXPERIENCE</Text>
+                  <TextInput
+                    style={s.input}
+                    placeholder="e.g. 3"
+                    placeholderTextColor="#aaa"
+                    keyboardType="number-pad"
+                    value={form.experience}
+                    onChangeText={v => setForm({ ...form, experience: v.replace(/[^0-9]/g, "") })}
+                  />
+
                   <Text style={s.fieldLabel}>PASSWORD</Text>
                   <TextInput style={s.input} placeholder="Password (min 6 characters)" placeholderTextColor="#aaa" secureTextEntry value={form.password} onChangeText={v => setForm({ ...form, password: v })} />
                   <TouchableOpacity style={s.termsRow} onPress={() => setTermsAccepted(!termsAccepted)} activeOpacity={0.8}>
@@ -900,7 +1384,7 @@ export default function ArtisanScreen() {
                     Profile Photo <Text style={{ color: "#f97316" }}>★ Required</Text>
                   </Text>
                   <Text style={{ color: "#888", fontSize: 13, textAlign: "center", marginBottom: 20, lineHeight: 20 }}>
-                    Clients trust artisans with real photos. Use a clear face photo.
+                   Take a fresh selfie now — no gallery uploads allowed. This keeps your profile genuine.
                   </Text>
                   <TouchableOpacity
                     onPress={pickProfilePhoto}
@@ -914,9 +1398,9 @@ export default function ArtisanScreen() {
                       </>
                     ) : (
                       <>
-                        <Text style={{ fontSize: 52, marginBottom: 10 }}>📸</Text>
-                        <Text style={{ color: "#f97316", fontWeight: "700", fontSize: 15 }}>Tap to upload your photo</Text>
-                        <Text style={{ color: "#888", fontSize: 12, marginTop: 6 }}>JPG or PNG, max 5MB</Text>
+                        <Text style={{ fontSize: 52, marginBottom: 10 }}>🤳</Text>
+                       <Text style={{ color: "#f97316", fontWeight: "700", fontSize: 15 }}>Tap to take your photo</Text>
+                       <Text style={{ color: "#888", fontSize: 12, marginTop: 6 }}>Camera only — no gallery uploads</Text>
                       </>
                     )}
                   </TouchableOpacity>
@@ -1010,7 +1494,9 @@ const ac = StyleSheet.create({
   tapHint:    { color: "#555", fontSize: 11 },
   waRow:      { flexDirection: "row", alignItems: "center", backgroundColor: "#0a2a14", borderRadius: 12, padding: 14, marginBottom: 10, gap: 10 },
   waEmoji:    { fontSize: 18 },
-  waTxt:      { color: "#25D366", fontWeight: "bold", fontSize: 14, flex: 1 },
+ waTxt:      { color: "#25D366", fontWeight: "bold", fontSize: 14, flex: 1 },
+  chatBtn:    { flexDirection: "row", alignItems: "center", justifyContent: "center", backgroundColor: "#f97316", borderRadius: 12, padding: 14, marginBottom: 10, gap: 8 },
+  chatBtnTxt: { color: "#fff", fontWeight: "800", fontSize: 15 },
   timerRow:   { flexDirection: "row", alignItems: "center" },
   timerTxt:   { color: "#555", fontSize: 11 },
 });
@@ -1067,16 +1553,16 @@ const aw = StyleSheet.create({
 
 const d = StyleSheet.create({
   root:           { flex: 1, backgroundColor: "#0a0a0a" },
-  topBar:         { backgroundColor: "#f97316", flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 20, paddingBottom: 16 },
-  topBarLeft:     { flexDirection: "row", alignItems: "center", gap: 12 },
-  topBarRight:    { flexDirection: "row", alignItems: "center", gap: 12 },
-  topBarBrand:    { color: "#fff", fontSize: 22, fontWeight: "900", letterSpacing: -0.5 },
-  supportBtn:     { flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: "#fff", borderRadius: 20, paddingHorizontal: 12, paddingVertical: 6 },
-  supportBtnTxt:  { color: "#f97316", fontSize: 13, fontWeight: "800", letterSpacing: 0.2 },
-  bellBox:        { width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center" },
+  topBar:         { backgroundColor: "#f97316", flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingBottom: 16, gap: 10 },
+  topBarBrand:    { color: "#fff", fontSize: 22, fontWeight: "900", letterSpacing: -0.5, flexShrink: 0 },
+  chatBtnWrap:    { shadowColor: "#7C3AED", shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.6, shadowRadius: 8, elevation: 6, flexShrink: 0 },
+  chatBtn:        { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "#5B34D6", paddingVertical: 8, paddingHorizontal: 14, borderRadius: 24, borderWidth: 1.5, borderColor: "rgba(255,255,255,0.35)" },
+  chatBtnTxt:     { color: "#fff", fontWeight: "700", fontSize: 14 },
+  chatBadge:      { backgroundColor: "#ef4444", borderRadius: 10, minWidth: 20, height: 20, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", marginLeft: 2, borderWidth: 1, borderColor: "rgba(255,255,255,0.85)" },
+  chatBadgeTxt:   { color: "#fff", fontSize: 11, fontWeight: "800" },
+  menuBtn:        { width: 40, height: 40, borderRadius: 10, backgroundColor: "#111111", alignItems: "center", justifyContent: "center", flexShrink: 0 },
   bellBadge:      { position: "absolute", top: -2, right: -2, backgroundColor: "#ef4444", borderRadius: 8, minWidth: 16, height: 16, alignItems: "center", justifyContent: "center" },
   bellBadgeTxt:   { color: "#fff", fontSize: 9, fontWeight: "bold" },
-  avatarBox:      { width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center", overflow: "hidden" },
   avatarImg:      { width: 40, height: 40 },
   avatarInitial:  { color: "#fff", fontWeight: "bold", fontSize: 18 },
   greetCard:      { flexDirection: "row", alignItems: "center", backgroundColor: "#161616", margin: 16, borderRadius: 16, padding: 20, borderWidth: 1, borderColor: "#222" },
@@ -1136,6 +1622,72 @@ const sm = StyleSheet.create({
   itemSub:    { color: "#666", fontSize: 12, marginTop: 2 },
 });
 
+const nd = StyleSheet.create({
+  overlay:        { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.55)" },
+  drawer:         { position: "absolute", right: 0, top: 0, bottom: 0, width: "80%", backgroundColor: "#0F1117", paddingTop: 56, paddingHorizontal: 18, borderTopLeftRadius: 20, borderBottomLeftRadius: 20, shadowColor: "#000", shadowOffset: { width: -4, height: 0 }, shadowOpacity: 0.4, shadowRadius: 12, elevation: 16 },
+  header:         { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 20 },
+  title:          { color: "#fff", fontSize: 18, fontWeight: "800" },
+  closeBtn:       { width: 32, height: 32, borderRadius: 8, backgroundColor: "#1C1F29", alignItems: "center", justifyContent: "center" },
+  item:           { flexDirection: "row", alignItems: "center", paddingVertical: 13 },
+  iconWrap:       { width: 34, height: 34, borderRadius: 10, backgroundColor: "rgba(249,115,22,0.12)", alignItems: "center", justifyContent: "center", marginRight: 12 },
+  iconWrapDanger: { backgroundColor: "rgba(239,68,68,0.12)" },
+  itemLabel:      { flex: 1, color: "#E5E7EB", fontSize: 15, fontWeight: "600" },
+  itemLabelDanger:{ color: "#EF4444" },
+  divider:        { height: 1, backgroundColor: "rgba(255,255,255,0.08)", marginVertical: 10 },
+});
+
+const mj = StyleSheet.create({
+  badge:          { backgroundColor: '#FF3B3B', borderRadius: 12, paddingHorizontal: 8, paddingVertical: 2, minWidth: 24, alignItems: 'center' },
+  badgeTxt:       { color: '#fff', fontSize: 11, fontWeight: '800' },
+  timeLabel:      { color: '#444', fontSize: 12 },
+  counterBanner:  { backgroundColor: '#1a0800', borderRadius: 16, padding: 16, marginBottom: 14, borderWidth: 1, borderColor: '#FF6B0033' },
+  counterTop:     { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 },
+  fireEmoji:      { fontSize: 20 },
+  counterText:    { color: '#aaa', fontSize: 14 },
+  counterNum:     { color: '#FF6B00', fontWeight: '900', fontSize: 22 },
+  earningsRow:    { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
+  moneyEmoji:     { fontSize: 16 },
+  earningsText:   { color: '#FFB800', fontWeight: '700', fontSize: 15 },
+  proLine:        { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#ffffff08', borderRadius: 8, padding: 10, borderLeftWidth: 3, borderLeftColor: '#FFB800' },
+  proLineEmoji:   { fontSize: 14 },
+  proLineTxt:     { color: '#FFB800', fontSize: 12, fontWeight: '600', flex: 1 },
+  card:           { backgroundColor: '#161616', borderRadius: 16, marginBottom: 12, borderWidth: 1, borderColor: '#2a2a2a', borderLeftWidth: 3, overflow: 'hidden' },
+  cardTop:        { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, paddingBottom: 10 },
+  skillIcon:      { width: 36, height: 36, borderRadius: 10, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  skillEmoji:     { fontSize: 18 },
+  skillName:      { color: '#fff', fontWeight: '700', fontSize: 14 },
+  jobType:        { color: '#666', fontSize: 11, marginTop: 1 },
+  missedBadge:    { backgroundColor: '#FF3B3B', borderRadius: 20, paddingHorizontal: 8, paddingVertical: 3 },
+  missedBadgeTxt: { color: '#fff', fontSize: 9, fontWeight: '800', letterSpacing: 0.5 },
+  cardDetails:    { paddingHorizontal: 14, paddingBottom: 10, gap: 4 },
+  detailRow:      { fontSize: 13 },
+  detailArea:     { color: '#aaa' },
+  detailAddress:  { color: '#777' },
+  cardBottom:     { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 12 },
+  budgetPill:     { backgroundColor: '#FF6B0015', borderWidth: 1, borderColor: '#FF6B0033', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 5 },
+  budgetTxt:      { color: '#FF6B00', fontWeight: '800', fontSize: 14 },
+  timeTxt:        { color: '#555', fontSize: 12 },
+  cardCta:        { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 12, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#2a2a2a' },
+  ctaHint:        { color: '#666', fontSize: 11 },
+  ctaBadge:       { backgroundColor: '#FFB80015', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  ctaBadgeTxt:    { color: '#FFB800', fontSize: 11, fontWeight: '700' },
+  moreTxt:        { color: '#555', fontSize: 12, textAlign: 'center', paddingVertical: 12 },
+  sheetOverlay:   { flex: 1, backgroundColor: 'rgba(0,0,0,0.75)', justifyContent: 'flex-end' },
+  sheet:          { backgroundColor: '#161616', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 24, paddingBottom: 40, borderWidth: 1, borderColor: '#2a2a2a', borderBottomWidth: 0 },
+  sheetHandle:    { width: 40, height: 4, backgroundColor: '#333', borderRadius: 2, alignSelf: 'center', marginBottom: 20 },
+  sheetEmoji:     { fontSize: 36, textAlign: 'center', marginBottom: 8 },
+  sheetTitle:     { color: '#fff', fontWeight: '800', fontSize: 20, textAlign: 'center', marginBottom: 8 },
+  sheetSub:       { color: '#666', fontSize: 13, textAlign: 'center', lineHeight: 20, marginBottom: 20 },
+  featureList:    { backgroundColor: '#0d0d0d', borderRadius: 14, padding: 16, marginBottom: 16, gap: 10 },
+  featureRow:     { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  featureCheck:   { width: 20, height: 20, borderRadius: 6, backgroundColor: 'rgba(34,197,94,0.15)', alignItems: 'center', justifyContent: 'center' },
+  featureTxt:     { color: '#ccc', fontSize: 13 },
+  upgradeBtn:     { backgroundColor: '#FF6B00', borderRadius: 14, paddingVertical: 16, alignItems: 'center', marginBottom: 10, elevation: 8 },
+  upgradeBtnTxt:  { color: '#fff', fontWeight: '800', fontSize: 16 },
+  laterBtn:       { paddingVertical: 12, alignItems: 'center' },
+  laterTxt:       { color: '#555', fontSize: 13 },
+});
+
 const s = StyleSheet.create({
   root:            { flex: 1, backgroundColor: "#0a0a0a" },
   header:          { alignItems: "center", paddingTop: 60, paddingBottom: 24, paddingHorizontal: 20 },
@@ -1170,6 +1722,6 @@ const s = StyleSheet.create({
   checkbox:        { width: 22, height: 22, borderRadius: 6, borderWidth: 2, borderColor: "#f97316", backgroundColor: "transparent", alignItems: "center", justifyContent: "center", marginTop: 1, flexShrink: 0 },
   checkboxChecked: { backgroundColor: "#f97316" },
   checkmark:       { color: "#fff", fontSize: 14, fontWeight: "900" },
-  termsTxt:        { color: "#ccc", fontSize: 13, lineHeight: 20, flex: 1 },
+ termsTxt:        { color: "#ccc", fontSize: 13, lineHeight: 20, flex: 1 },
   termsLink:       { color: "#f97316", fontWeight: "700" },
 });

@@ -1,22 +1,22 @@
 import * as ImagePicker from "expo-image-picker";
+import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import {
-    ActivityIndicator,
-    Alert,
-    Dimensions,
-    Image,
-    KeyboardAvoidingView,
-    Modal,
-    Platform,
-    ScrollView,
-    StatusBar,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View,
+  ActivityIndicator,
+  Alert,
+  Dimensions,
+  Image,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from "react-native";
-import { useFocusEffect } from "@react-navigation/native";
 import { useAuth } from "../services/context";
 
 const API      = "https://zuno.ng/api";
@@ -41,13 +41,17 @@ const LGAS = [
 ];
 
 const CATEGORIES = [
-  "AC Technician","Plumber","Electrician","Carpenter","Painter",
-  "Welder","Tiler","Generator Technician","CCTV Installer",
-  "Satellite Installer","Home Cleaner","Fumigator","Laundry",
-  "Fashion Designer","Barber","Make-up Artist","Photographer",
-  "Graphic Designer","Web Developer","Other",
+  "AC Technician","Electrician","Plumber","Cleaner","Carpenter","Painter",
+  "Tiler","Fumigation","Locksmith","Electronics Repair","Gardener",
+  "Auto Mechanic","Welder","Generator Repair","Washing Machine Repair",
+  "Refrigerator Repair","TV Mounting","Microwave Repair","Borehole / Water",
+  "CCTV / Security","Roof Repair","Inverter / Solar","POP Ceiling","Masonry",
+  "Aluminium & Glass","Interior Decor","Moving & Relocation",
+  "Networking / Wi-Fi","Upholstery","Tailoring & Fashion","Makeup Artist",
+  "Hair Stylist / Barber","Event Decorator","Photography","Videography",
+  "Catering","Tutoring","Computer & Phone","Office Cleaning",
+  "Appliance Install","Other",
 ];
-
 const toUrl = (p?: string | null) => {
   if (!p) return "";
   return p.startsWith("http") ? p : `${BASE_URL}/${p.replace(/^\/+/, "")}`;

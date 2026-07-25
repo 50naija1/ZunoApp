@@ -1,8 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
+  Linking,
   Modal,
   RefreshControl,
   ScrollView,
@@ -171,9 +173,78 @@ function ActiveJobWarningModal({ visible, onStayOffline, onGoOnline }: {
   );
 }
 
+// ─── Upgrade Bottom Sheet ─────────────────────────────────────────────────────
+const WHATSAPP_NUMBER = "2349164096900";
+function UpgradeSheet({ visible, job, artisan, onClose }: {
+  visible: boolean; job: any; artisan: any; onClose: () => void;
+}) {
+  const openWhatsApp = () => {
+    const msg = encodeURIComponent(
+      `Hello Zuno! 👋\n\nI want to upgrade to *Premium Plan* (₦12,000/mo) to accept jobs.\n\nMy details:\n- Name: ${artisan?.full_name || "—"}\n- Phone: ${artisan?.phone || "—"}\n- Category: ${artisan?.category || "—"}\n- LGA: ${artisan?.lga || "—"}\n\nPlease confirm my subscription. Thank you!`
+    );
+    Linking.openURL(`https://wa.me/${WHATSAPP_NUMBER}?text=${msg}`);
+    onClose();
+  };
+
+  return (
+    <Modal transparent visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+      <TouchableOpacity style={up.overlay} activeOpacity={1} onPress={onClose}>
+        <View style={up.sheet}>
+          <View style={up.handle} />
+          <Text style={up.lockEmoji}>🔒</Text>
+          <Text style={up.title}>Premium Feature</Text>
+          <Text style={up.sub}>
+            Upgrade to accept this job and all future jobs in real time.
+          </Text>
+
+          {job && (
+            <View style={up.jobPreview}>
+              <Text style={up.jobPreviewTitle}>
+                {job.title || job.category || "New Job"}
+              </Text>
+              <View style={up.jobPreviewMeta}>
+                {!!job.lga && (
+                  <Text style={up.jobPreviewLga}>📍 {job.lga}</Text>
+                )}
+                {!!job.budget && (
+                  <Text style={up.jobPreviewBudget}>
+                    ₦{Number(job.budget).toLocaleString()}
+                  </Text>
+                )}
+              </View>
+            </View>
+          )}
+
+          <View style={up.features}>
+            {[
+              "🔔 Real-time job alerts instantly",
+              "⏱️ 10 minutes to accept each job",
+              "🏆 Priority over Basic artisans",
+              "✅ Verified badge on profile",
+            ].map((f, i) => (
+              <View key={i} style={up.featureRow}>
+                <Text style={up.featureTxt}>{f}</Text>
+              </View>
+            ))}
+          </View>
+
+          <TouchableOpacity style={up.whatsappBtn} onPress={openWhatsApp} activeOpacity={0.85}>
+            <Text style={up.whatsappBtnTxt}>💬 Upgrade via WhatsApp — ₦12,000/mo</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={up.laterBtn} onPress={onClose}>
+            <Text style={up.laterTxt}>Maybe later</Text>
+          </TouchableOpacity>
+        </View>
+      </TouchableOpacity>
+    </Modal>
+  );
+}
+
 // ─── Jobs Screen ──────────────────────────────────────────────────────────────
 export default function JobsScreen() {
   const { artisanToken, artisanData, refreshArtisanData } = useAuth();
+  const router = useRouter();
+
   const [jobs,         setJobs]         = useState<any[]>([]);
   const [loading,      setLoading]      = useState(true);
   const [refreshing,   setRefreshing]   = useState(false);
@@ -191,6 +262,10 @@ export default function JobsScreen() {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [isOnline,    setIsOnline]    = useState(false);
   const pendingToggleRef = useRef<boolean>(false);
+
+  // free_access=1 means paid plan, free_access=0 means basic
+  const isBasicPlan = artisanData?.subscription_plan !== 'premium';
+  const [upgradeSheet, setUpgradeSheet] = useState<{ visible: boolean; job: any }>({ visible: false, job: null });
 
   // Load active job from storage on mount
   useEffect(() => {
@@ -378,6 +453,12 @@ export default function JobsScreen() {
           socketService.emitToggle(artisanData?.id, 1);
         }}
       />
+      <UpgradeSheet
+        visible={upgradeSheet.visible}
+        job={upgradeSheet.job}
+        artisan={artisanData}
+        onClose={() => setUpgradeSheet({ visible: false, job: null })}
+      />
 
       <View style={s.header}>
         <View>
@@ -435,15 +516,26 @@ export default function JobsScreen() {
                       {!!job.budget && <Text style={s.metaBudget}>₦{Number(job.budget).toLocaleString()}</Text>}
                     </View>
                     <Text style={s.jobTime}>{job.created_at || "Just now"}</Text>
-                    <TouchableOpacity
-                      style={s.acceptBtn}
-                      onPress={() => acceptJob(String(job.id))}
-                      disabled={accepting === String(job.id)}
-                      activeOpacity={0.85}>
-                      {accepting === String(job.id)
-                        ? <ActivityIndicator color="#fff" />
-                        : <Text style={s.acceptBtnTxt}>✅ Accept Job →</Text>}
-                    </TouchableOpacity>
+
+                    {/* ── Plan gate: Basic → upgrade sheet, Paid → accept button ── */}
+                    {isBasicPlan ? (
+                      <TouchableOpacity
+                        style={s.upgradeBtn}
+                        onPress={() => setUpgradeSheet({ visible: true, job })}
+                        activeOpacity={0.85}>
+                        <Text style={s.upgradeBtnTxt}>🔒 Upgrade to Accept This Job →</Text>
+                      </TouchableOpacity>
+                    ) : (
+                      <TouchableOpacity
+                        style={s.acceptBtn}
+                        onPress={() => acceptJob(String(job.id))}
+                        disabled={accepting === String(job.id)}
+                        activeOpacity={0.85}>
+                        {accepting === String(job.id)
+                          ? <ActivityIndicator color="#fff" />
+                          : <Text style={s.acceptBtnTxt}>✅ Accept Job →</Text>}
+                      </TouchableOpacity>
+                    )}
                   </View>
                 ))}
               </>
@@ -617,7 +709,7 @@ const s = StyleSheet.create({
   cardCompleted:     { backgroundColor: "#0d1a1a", borderColor: "#3b82f6" },
   cardCancelled:     { backgroundColor: "#1a0d0d", borderColor: "#ef4444" },
   cardTop:           { flexDirection: "row", alignItems: "center", marginBottom: 8, gap: 8 },
-  jobTitle:          { color: "#fff", fontWeight: "800", fontSize: 16, flex: 1 },
+  jobTitle:          { color: "#fff", fontWeight: "900", fontSize: 18, flex: 1 },
   badgeNew:          { backgroundColor: "#f97316", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 },
   badgeNewTxt:       { color: "#fff", fontSize: 11, fontWeight: "800" },
   badgeAccepted:     { backgroundColor: "rgba(34,197,94,0.15)", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 },
@@ -631,18 +723,43 @@ const s = StyleSheet.create({
   deleteBtnTxt:      { color: "#fff", fontSize: 12, fontWeight: "900" },
   jobDesc:           { color: "#aaa", fontSize: 13, lineHeight: 20, marginBottom: 10 },
   metaRow:           { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 },
-  metaItem:          { color: "#888", fontSize: 13 },
-  metaBudget:        { color: "#22c55e", fontSize: 15, fontWeight: "800" },
+  metaItem:          { color: "#fff", fontSize: 15, fontWeight: "800" },
+  metaBudget:        { color: "#22c55e", fontSize: 18, fontWeight: "900" },
   phoneRow:          { flexDirection: "row", alignItems: "center", backgroundColor: "#0a2a0a", borderRadius: 10, padding: 10, marginBottom: 8, gap: 8 },
   phoneIcon:         { fontSize: 16 },
   phoneNum:          { color: "#22c55e", fontWeight: "700", fontSize: 15 },
-  jobTime:           { color: "#555", fontSize: 12, marginBottom: 12 },
+  jobTime:           { color: "#888", fontSize: 13, fontWeight: "700", marginBottom: 12 },
   acceptBtn:         { backgroundColor: "#f97316", borderRadius: 12, paddingVertical: 14, alignItems: "center" },
   acceptBtnTxt:      { color: "#fff", fontWeight: "800", fontSize: 15 },
+  // ── Basic plan upgrade button (replaces accept for free-plan artisans) ──
+  upgradeBtn:        { backgroundColor: "rgba(249,115,22,0.08)", borderRadius: 12, paddingVertical: 14, alignItems: "center", borderWidth: 1.5, borderColor: "#f97316" },
+  upgradeBtnTxt:     { color: "#f97316", fontWeight: "800", fontSize: 15 },
   completeToggleRow: { flexDirection: "row", alignItems: "center", backgroundColor: "rgba(255,255,255,0.03)", borderRadius: 14, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: "#1a3a1a" },
   completeToggleLabel:{ color: "#fff", fontWeight: "800", fontSize: 14 },
   completeToggleSub: { color: "#555", fontSize: 11, marginTop: 2 },
   cancelJobBtn:      { backgroundColor: "rgba(239,68,68,0.08)", borderRadius: 12, paddingVertical: 13, alignItems: "center", borderWidth: 1, borderColor: "rgba(239,68,68,0.3)" },
   cancelJobBtnOff:   { opacity: 0.5 },
   cancelJobBtnTxt:   { color: "#ef4444", fontWeight: "800", fontSize: 14 },
+});
+
+// ─── Upgrade Sheet Styles ─────────────────────────────────────────────────────
+const up = StyleSheet.create({
+  overlay:          { flex: 1, backgroundColor: "rgba(0,0,0,0.75)", justifyContent: "flex-end" },
+  sheet:            { backgroundColor: "#161616", borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 24, paddingBottom: 44, borderWidth: 1, borderColor: "#2a2a2a", borderBottomWidth: 0 },
+  handle:           { width: 44, height: 4, backgroundColor: "#333", borderRadius: 2, alignSelf: "center", marginBottom: 24 },
+  lockEmoji:        { fontSize: 40, textAlign: "center", marginBottom: 10 },
+  title:            { color: "#fff", fontWeight: "900", fontSize: 22, textAlign: "center", marginBottom: 8 },
+  sub:              { color: "#888", fontSize: 14, textAlign: "center", lineHeight: 22, marginBottom: 20 },
+  jobPreview:       { backgroundColor: "#1a1a1a", borderRadius: 14, padding: 16, marginBottom: 20, borderWidth: 1, borderColor: "#f97316" },
+  jobPreviewTitle:  { color: "#fff", fontWeight: "900", fontSize: 17, marginBottom: 8 },
+  jobPreviewMeta:   { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  jobPreviewLga:    { color: "#fff", fontWeight: "800", fontSize: 15 },
+  jobPreviewBudget: { color: "#22c55e", fontWeight: "900", fontSize: 18 },
+  features:         { backgroundColor: "#0d0d0d", borderRadius: 14, padding: 16, marginBottom: 20, gap: 10 },
+  featureRow:       { flexDirection: "row", alignItems: "center" },
+  featureTxt:       { color: "#ccc", fontSize: 14, fontWeight: "700" },
+  whatsappBtn:      { backgroundColor: "#25D366", borderRadius: 14, paddingVertical: 17, alignItems: "center", marginBottom: 12, elevation: 8, shadowColor: "#25D366", shadowOpacity: 0.4, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } },
+  whatsappBtnTxt:   { color: "#fff", fontWeight: "900", fontSize: 15 },
+  laterBtn:         { paddingVertical: 14, alignItems: "center" },
+  laterTxt:         { color: "#555", fontSize: 14 },
 });

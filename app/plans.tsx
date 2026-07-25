@@ -7,79 +7,45 @@ const PLANS = [
   {
     key:     "basic",
     name:    "Basic",
-    price:   "₦1,500",
-    period:  "/mo",
+    price:   "Free",
+    period:  "",
     color:   "#aaa",
     emoji:   "🔓",
     features: [
       "Profile listed on Zuno",
-      "Receive job notifications",
+      "No real-time job alerts",
       "Basic profile visible to clients",
+      "Jobs appear in missed jobs only",
     ],
-    btnText: "Subscribe – Basic ₦1,500",
+    btnText: "",
     style:   "outline",
-    popular: false,
-  },
-  {
-    key:     "standard",
-    name:    "Standard",
-    price:   "₦3,000",
-    period:  "/mo",
-    color:   "#60a5fa",
-    emoji:   "✅",
-    features: [
-      "Everything in Basic",
-      "✅ Verified badge on profile",
-      "Portfolio photos",
-      "Mid-search placement",
-    ],
-    btnText: "Upgrade to Standard ₦3,000",
-    style:   "blue",
-    popular: true,
-  },
-  {
-    key:     "pro",
-    name:    "Pro",
-    price:   "₦5,000",
-    period:  "/mo",
-    color:   "#a78bfa",
-    emoji:   "🏆",
-    features: [
-      "Everything in Standard",
-      "🏆 Pro badge on profile",
-      "Featured placement in search",
-      "Priority alerts — 2 mins early",
-      "Top search results",
-    ],
-    btnText: "Upgrade to Pro ₦5,000",
-    style:   "purple",
     popular: false,
   },
   {
     key:     "premium",
     name:    "Premium",
-    price:   "₦8,000",
+    price:   "₦12,000",
     period:  "/mo",
     color:   "#f97316",
     emoji:   "🌟",
     features: [
-      "Everything in Pro",
+      "🔔 Real-time job alerts instantly",
+      "⏱️ 10 minutes to accept each job",
       "🌟 Homepage spotlight",
-      "Social media feature",
-      "First to receive ALL Lagos jobs",
-      "Dedicated profile URL",
+      "✅ Verified badge on profile",
+      "📸 Portfolio & work photos",
+      "🏆 Top search placement",
+      "📱 Social media feature",
     ],
-    btnText: "Upgrade to Premium ₦8,000",
+    btnText: "Upgrade to Premium ₦12,000",
     style:   "orange",
-    popular: false,
+    popular: true,
   },
 ];
 
 const BTN_COLORS: Record<string, { bg: string; border: string; text: string }> = {
-  outline: { bg: "transparent",  border: "#444",    text: "#aaa"     },
-  blue:    { bg: "#1e3a5f",      border: "#60a5fa", text: "#60a5fa"  },
-  purple:  { bg: "#2e1a5f",      border: "#a78bfa", text: "#a78bfa"  },
-  orange:  { bg: "#f97316",      border: "#f97316", text: "#fff"     },
+  outline: { bg: "transparent", border: "#444", text: "#aaa" },
+  orange:  { bg: "#f97316",     border: "#f97316", text: "#fff" },
 };
 
 export default function PlansScreen() {
@@ -102,7 +68,7 @@ export default function PlansScreen() {
         <Text style={s.headerTag}>SUBSCRIPTION PLANS</Text>
         <Text style={s.headerTitle}>Choose Your Plan</Text>
         <Text style={s.headerSub}>
-          Tap any plan to subscribe via WhatsApp instantly
+          Tap Premium to subscribe via WhatsApp instantly
         </Text>
       </View>
 
@@ -113,9 +79,9 @@ export default function PlansScreen() {
           <Text style={s.currentLeft}>Current Plan</Text>
           <View style={s.currentRight}>
             <Text style={s.currentPlanName}>
-              {currentPlan.charAt(0).toUpperCase() + currentPlan.slice(1)}
+              {currentPlan === "premium" ? "🌟 Premium" : "🔓 Basic (Free)"}
             </Text>
-            {currentPlan !== "basic" && artisanData?.subscription_expiry && (
+            {currentPlan === "premium" && artisanData?.subscription_expiry && (
               <Text style={s.currentExpiry}>
                 Expires: {new Date(artisanData.subscription_expiry).toLocaleDateString("en-NG", { day: "numeric", month: "short", year: "numeric" })}
               </Text>
@@ -124,8 +90,10 @@ export default function PlansScreen() {
         </View>
 
         {PLANS.map((plan) => {
-          const isActive = currentPlan === plan.key;
-          const btn      = BTN_COLORS[plan.style];
+          const isActive = currentPlan === plan.key ||
+            // treat old pro/standard as premium for display
+            (plan.key === "premium" && ["pro", "standard", "premium"].includes(currentPlan));
+          const btn = BTN_COLORS[plan.style];
 
           return (
             <View
@@ -138,7 +106,7 @@ export default function PlansScreen() {
 
               {plan.popular && !isActive && (
                 <View style={[s.popularBadge, { backgroundColor: plan.color }]}>
-                  <Text style={s.popularText}>MOST POPULAR</Text>
+                  <Text style={s.popularText}>RECOMMENDED</Text>
                 </View>
               )}
 
@@ -156,7 +124,7 @@ export default function PlansScreen() {
                 </View>
                 <View style={s.priceBox}>
                   <Text style={[s.planPrice, { color: plan.color }]}>{plan.price}</Text>
-                  <Text style={s.planPeriod}>{plan.period}</Text>
+                  {!!plan.period && <Text style={s.planPeriod}>{plan.period}</Text>}
                 </View>
               </View>
 
@@ -171,18 +139,24 @@ export default function PlansScreen() {
               </View>
 
               {/* CTA button */}
-              <TouchableOpacity
-                style={[
-                  s.btn,
-                  { backgroundColor: btn.bg, borderColor: btn.border },
-                  isActive && s.btnDisabled,
-                ]}
-                onPress={() => !isActive && openWhatsApp(plan)}
-                disabled={isActive}>
-                <Text style={[s.btnText, { color: isActive ? "#666" : btn.text }]}>
-                  {isActive ? "✓ Active Plan" : `💬 ${plan.btnText}`}
-                </Text>
-              </TouchableOpacity>
+              {plan.key === "basic" ? (
+                <View style={[s.btn, s.btnDisabled]}>
+                  <Text style={[s.btnText, { color: "#555" }]}>✓ Free Plan</Text>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  style={[
+                    s.btn,
+                    { backgroundColor: btn.bg, borderColor: btn.border },
+                    isActive && s.btnDisabled,
+                  ]}
+                  onPress={() => !isActive && openWhatsApp(plan)}
+                  disabled={isActive}>
+                  <Text style={[s.btnText, { color: isActive ? "#666" : btn.text }]}>
+                    {isActive ? "✓ Active Plan" : `💬 ${plan.btnText}`}
+                  </Text>
+                </TouchableOpacity>
+              )}
 
             </View>
           );
@@ -191,7 +165,7 @@ export default function PlansScreen() {
         {/* Footer note */}
         <View style={s.footNote}>
           <Text style={s.footNoteText}>
-            💬 Plans are activated via WhatsApp. Send your payment proof and our team will upgrade you instantly.
+            💬 Premium is activated via WhatsApp. Send your payment proof and our team will upgrade you within minutes.
           </Text>
         </View>
 
@@ -212,7 +186,7 @@ const s = StyleSheet.create({
   currentPlanName: { color: "#f97316", fontSize: 16, fontWeight: "900" },
   currentExpiry:   { color: "#666", fontSize: 11, marginTop: 2 },
   card:            { backgroundColor: "#1a1a1a", borderRadius: 18, padding: 20, marginBottom: 14, borderWidth: 1, borderColor: "#2a2a2a" },
-  cardPopular:     { borderColor: "#60a5fa55" },
+  cardPopular:     { borderColor: "rgba(249,115,22,0.4)" },
   popularBadge:    { borderRadius: 20, paddingHorizontal: 12, paddingVertical: 4, alignSelf: "flex-start", marginBottom: 12 },
   popularText:     { color: "#fff", fontSize: 10, fontWeight: "800", letterSpacing: 0.5 },
   activeBadge:     { borderRadius: 20, paddingHorizontal: 12, paddingVertical: 4, alignSelf: "flex-start", marginBottom: 12, opacity: 0.9 },

@@ -106,6 +106,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // ── Logout — disconnect socket ────────────────────────────────────────────
   const logoutArtisan = async () => {
+    // Tell the backend to forget this device's push token, while we still
+    // have the auth token needed to identify which artisan is logging out.
+    // Best-effort: logout should not be blocked or delayed by a network call.
+    if (tokenRef.current) {
+      fetch(`${API}/artisan/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenRef.current}` },
+      }).catch(() => {});
+    }
     socketService.disconnect();
     tokenRef.current = null;
     setArtisanToken(null);
