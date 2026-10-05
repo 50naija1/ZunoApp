@@ -1,9 +1,10 @@
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { createAudioPlayer } from "expo-audio";
+import { startRingtone, stopRingtone } from "../services/ringtone";
 import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -22,13 +23,19 @@ import {
   View
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import AdvertiseScreen from "../screens/advertise";
 import MessagesScreen from "../screens/MessagesScreen";
+import MyAdsScreen from "../screens/MyAdsScreen";
+import PerformanceScreen from "../screens/PerformanceScreen";
+import PromoteServiceScreen from "../screens/PromoteServiceScreen";
 import SettingsScreen from "../screens/SettingsScreen";
+import { iconEmoji, useZunoCatalog } from "../screens/useZunoCatalog";
 import { useAuth } from "../services/context";
 import { setupNotificationListeners, setupPushNotifications } from "../services/notificationService";
 import { socketService } from "../services/socketService";
 
 const API = "https://zuno.ng/api";
+const ADMIN_WA = "2348144202404"; // used by the booking accept flow (moved here from AlertsScreen)
 
 // ─── Format message timestamp (e.g. "2:45 PM") ────────────────────────────────
 function fmtMsgTime(dateStr: string) {
@@ -44,32 +51,9 @@ function fmtMsgTime(dateStr: string) {
   return `${hours}:${minStr} ${ampm}`;
 }
 
-const SKILLS = [
-  "AC Technician","Electrician","Plumber","Cleaner","Carpenter",
-  "Painter","Tiler","Welder","Auto Mechanic","Generator Repair",
-  "Fumigation","Locksmith","Electronics Repair","Gardener",
-  "Washing Machine Repair","Refrigerator Repair","TV Mounting",
-  "Microwave Repair","Borehole / Water","CCTV / Security",
-  "Roof Repair","Inverter / Solar","Other",
-];
-
-const LGAS = [
-  "Lekki","Victoria Island","Ikoyi","Ajah","Ikeja","Surulere",
-  "Yaba","Gbagada","Magodo","Ojodu","Ikorodu","Mushin",
-  "Oshodi","Agege","Apapa","Badagry","Epe","Alimosho",
-  "Kosofe","Shomolu","Other",
-];
-
 // ─── Beep ─────────────────────────────────────────────────────────────────────
 async function playBeep() {
-  try {
-    const player = createAudioPlayer(
-      { uri: "https://zuno.ng/beep.wav" }
-    );
-    player.play();
-  } catch (e) {
-    console.warn("[Beep] Failed to play:", e);
-  }
+  startRingtone();
 }
 
 // ─── Job Alert Popup ──────────────────────────────────────────────────────────
@@ -101,7 +85,7 @@ useEffect(() => {
   const mins        = Math.floor(secondsLeft / 60);
   const secs        = secondsLeft % 60;
   const timeStr     = `${mins}:${secs.toString().padStart(2, "0")}`;
-  const urgentColor = secondsLeft < 60 ? "#ef4444" : "#f97316";
+  const urgentColor = secondsLeft < 60 ? "#ef4444" : "#FF6B00";
 
   return (
     <Modal transparent animationType="none" statusBarTranslucent>
@@ -109,7 +93,7 @@ useEffect(() => {
         <Animated.View style={[pp.card, { transform: [{ scale: scaleAnim }], opacity: opacityAnim }]}>
           <View style={pp.header}>
             <View style={pp.headerLeft}>
-              <View style={pp.bellIcon}><Ionicons name="notifications" size={20} color="#f97316" /></View>
+              <View style={pp.bellIcon}><Ionicons name="notifications" size={20} color="#FF6B00" /></View>
               <View>
                 <Text style={pp.headerTitle}>NEW JOB NEAR YOU</Text>
                 <Text style={pp.headerSub}>Alert repeating until accepted</Text>
@@ -145,7 +129,7 @@ useEffect(() => {
           </View>
           <View style={pp.btnRow}>
             <TouchableOpacity
-              style={[pp.acceptBtn, isBasic && { backgroundColor: '#f97316' }]}
+              style={[pp.acceptBtn, isBasic && { backgroundColor: '#FF6B00' }]}
               onPress={isBasic ? onUpgrade : onAccept}
               activeOpacity={0.85}>
               <Ionicons name={isBasic ? "lock-closed" : "checkmark"} size={18} color="#fff" />
@@ -209,8 +193,122 @@ function AcceptedJobCard({ clientName, phone, jobTitle, onDismiss, onChat }: {
   );
 }
 
+// ─── Featured Artisan Card ────────────────────────────────────────────────────
+function FeaturedArtisanCard({ promotion, loading, onPromote, onViewPerformance }: { promotion: any; loading: boolean; onPromote: () => void; onViewPerformance: () => void }) {
+  if (loading) {
+    return (
+      <View style={fa.card}>
+        <ActivityIndicator color="#8B5CF6" />
+      </View>
+    );
+  }
+
+  if (!promotion) {
+    return (
+      <View style={fa.card}>
+        <View style={fa.row}>
+          <View style={fa.iconCircle}><Text style={{ fontSize: 22 }}>👑</Text></View>
+          <View style={{ flex: 1 }}>
+            <Text style={fa.title}>FEATURED ARTISAN</Text>
+            <Text style={fa.sub}>Get more visibility & appear in front of customers searching for your services.</Text>
+          </View>
+        </View>
+        <View style={fa.statusRow}>
+          <View style={fa.dotRed} />
+          <Text style={fa.statusTxtRed}>Not Active</Text>
+        </View>
+        <TouchableOpacity style={fa.promoteBtn} onPress={onPromote} activeOpacity={0.85}>
+          <Text style={fa.promoteBtnTxt}>⭐ Promote My Profile</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+ if (promotion.payment_status === 'pending_verification') {
+    return (
+      <View style={fa.card}>
+        <View style={fa.row}>
+          <View style={fa.iconCircle}><Text style={{ fontSize: 22 }}>👑</Text></View>
+          <Text style={fa.title}>FEATURED ARTISAN</Text>
+        </View>
+        <View style={fa.statusRow}>
+          <View style={fa.dotYellow} />
+          <Text style={fa.statusTxtYellow}>Payment Verification Pending</Text>
+        </View>
+        <Text style={fa.pendingTxt}>Your payment has been submitted and is waiting for verification.</Text>
+      </View>
+    );
+  }
+
+ if (promotion.status === 'active' && promotion.payment_status === 'successful') {
+    const expiresDate = promotion.expires_at ? new Date(promotion.expires_at) : null;
+    const daysLeft = expiresDate ? Math.max(0, Math.ceil((expiresDate.getTime() - Date.now()) / 86400000)) : null;
+    const a = promotion.analytics || {};
+    return (
+      <View style={fa.card}>
+        <View style={fa.row}>
+          <View style={fa.iconCircle}><Text style={{ fontSize: 22 }}>👑</Text></View>
+          <Text style={[fa.title, { flex: 1 }]}>FEATURED ARTISAN</Text>
+          {daysLeft !== null && (
+            <View style={fa.daysBadge}>
+              <Text style={fa.daysBadgeTxt}>{daysLeft}</Text>
+              <Text style={fa.daysBadgeLbl}>Days Left</Text>
+            </View>
+          )}
+        </View>
+        <View style={fa.statusRow}>
+          <View style={fa.dotGreen} />
+          <Text style={fa.statusTxtGreen}>Active</Text>
+        </View>
+        <Text style={fa.metaTxt}>{promotion.category} • {promotion.lga}</Text>
+        {expiresDate && (
+          <Text style={fa.expiresTxt}>
+            Expires on {expiresDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+          </Text>
+        )}
+        <View style={fa.statsRow}>
+          <View style={fa.statBox}><Text style={fa.statNum}>{a.profile_views ?? 0}</Text><Text style={fa.statLbl}>Profile Views</Text></View>
+          <View style={fa.statBox}><Text style={fa.statNum}>{a.chat_clicks ?? 0}</Text><Text style={fa.statLbl}>Chat Clicks</Text></View>
+          <View style={fa.statBox}><Text style={fa.statNum}>{a.job_enquiries ?? 0}</Text><Text style={fa.statLbl}>Job Enquiries</Text></View>
+        </View>
+        <View style={fa.btnRow}>
+         <TouchableOpacity style={fa.ghostBtn} onPress={onViewPerformance} activeOpacity={0.85}>
+  <Text style={fa.ghostBtnTxt}>View Performance</Text>
+</TouchableOpacity>
+<TouchableOpacity style={fa.promoteBtnSm} onPress={onPromote} activeOpacity={0.85}>
+  <Text style={fa.promoteBtnTxt}>Renew Now</Text>
+</TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View style={fa.card}>
+      <View style={fa.row}>
+        <View style={fa.iconCircle}><Text style={{ fontSize: 22 }}>👑</Text></View>
+        <Text style={fa.title}>FEATURED ARTISAN</Text>
+      </View>
+      <View style={fa.statusRow}>
+        <View style={fa.dotGrey} />
+        <Text style={fa.statusTxtGrey}>
+          {promotion.payment_status === 'rejected' ? 'Payment Could Not Be Verified' : 'Promotion Expired'}
+        </Text>
+      </View>
+      <TouchableOpacity style={fa.promoteBtn} onPress={onPromote} activeOpacity={0.85}>
+        <Text style={fa.promoteBtnTxt}>
+          {promotion.payment_status === 'rejected' ? '⭐ Try Again' : '⭐ Promote Again'}
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 // ─── Notification Bell Dropdown ───────────────────────────────────────────────
-function NotificationBell({ alerts, onClose }: { alerts: any[]; onClose: () => void }) {
+// Now shows BOTH job alerts and booking-request alerts (merged in from what
+// used to be the separate Alerts tab). Tapping a booking alert reopens the
+// Accept/Decline modal via onBookingTap.
+function NotificationBell({ alerts, onClose, onBookingTap }: { alerts: any[]; onClose: () => void; onBookingTap: (booking: any) => void }) {
   return (
     <Modal transparent animationType="fade" onRequestClose={onClose}>
       <TouchableOpacity style={nb.overlay} activeOpacity={1} onPress={onClose}>
@@ -226,23 +324,99 @@ function NotificationBell({ alerts, onClose }: { alerts: any[]; onClose: () => v
             </View>
           ) : (
             <ScrollView style={{ maxHeight: 320 }} showsVerticalScrollIndicator={false}>
-              {alerts.slice(0, 10).map((a, i) => (
-                <View key={a.id ?? i} style={nb.item}>
-                  <View style={nb.itemDot} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={nb.itemTitle}>{a.title || a.category || a.service || "Job Alert"}</Text>
-                    <Text style={nb.itemSub}>
-                      {a.lga || a.location || "Lagos"}
-                      {a.budget ? `  ·  ₦${Number(a.budget).toLocaleString()}` : ""}
-                    </Text>
-                    <Text style={nb.itemTime}>{a.time || a.created_at || "Just now"}</Text>
-                  </View>
-                </View>
-              ))}
+              {alerts.slice(0, 10).map((a, i) => {
+                const isBooking = a.type === "booking";
+                return (
+                  <TouchableOpacity
+                    key={a.id ?? i}
+                    style={nb.item}
+                    activeOpacity={isBooking ? 0.7 : 1}
+                    disabled={!isBooking}
+                    onPress={isBooking ? () => onBookingTap(a.booking) : undefined}
+                  >
+                    <View style={nb.itemDot} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={nb.itemTitle}>{a.title || a.category || a.service || "Job Alert"}</Text>
+                      <Text style={nb.itemSub}>
+                        {a.lga || a.location || "Lagos"}
+                        {a.budget ? `  ·  ₦${Number(a.budget).toLocaleString()}` : ""}
+                      </Text>
+                      <Text style={nb.itemTime}>{a.time || a.created_at || "Just now"}</Text>
+                      {isBooking && <Text style={nb.itemTapHint}>Tap to Accept or Decline →</Text>}
+                    </View>
+                  </TouchableOpacity>
+                );
+              })}
             </ScrollView>
           )}
         </View>
       </TouchableOpacity>
+    </Modal>
+  );
+}
+
+// ─── Booking Alert Modal ──────────────────────────────────────────────────────
+// Moved here from AlertsScreen so it fires no matter which tab the artisan is
+// on — it's driven by a socket listener that now lives in ArtisanDashboard,
+// which stays mounted the whole time the artisan is using the app.
+function BookingAlertModal({ booking, onClose, onAccept, onDecline }: {
+  booking: any; onClose: () => void; onAccept: () => void; onDecline: () => void;
+}) {
+  return (
+    <Modal visible transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent>
+      <View style={bm.overlay}>
+        <View style={bm.sheet}>
+          <View style={bm.handle} />
+
+          <View style={bm.headerRow}>
+            <View style={bm.headerIcon}>
+              <Text style={{ fontSize: 28 }}>📅</Text>
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={bm.headerTitle}>New Booking Request</Text>
+              <Text style={bm.headerSub}>A customer wants to book you</Text>
+            </View>
+            <TouchableOpacity onPress={onClose} style={bm.closeBtn}>
+              <Ionicons name="close" size={20} color="#888" />
+            </TouchableOpacity>
+          </View>
+
+          <View style={bm.detailBox}>
+            <View style={bm.detailRow}>
+              <Text style={bm.detailLabel}>CLIENT</Text>
+              <Text style={bm.detailValue}>{booking.client_name || "—"}</Text>
+            </View>
+            <View style={bm.detailRow}>
+              <Text style={bm.detailLabel}>TRADE</Text>
+              <Text style={[bm.detailValue, { color: "#FF6B00" }]}>{booking.trade || "—"}</Text>
+            </View>
+            <View style={bm.detailRow}>
+              <Text style={bm.detailLabel}>LOCATION</Text>
+              <Text style={[bm.detailValue, { color: "#22c55e" }]}>📍 {booking.lga || "Lagos"}</Text>
+            </View>
+            <View style={[bm.detailRow, { borderBottomWidth: 0 }]}>
+              <Text style={bm.detailLabel}>JOB DESC</Text>
+              <Text style={[bm.detailValue, { flex: 1, textAlign: "right" }]}>{booking.job_desc || "Not specified"}</Text>
+            </View>
+          </View>
+
+          <View style={bm.privacyNote}>
+            <Ionicons name="shield-checkmark" size={14} color="#FF6B00" />
+            <Text style={bm.privacyTxt}>  Client contact shared by admin after you accept</Text>
+          </View>
+
+          <TouchableOpacity style={bm.acceptBtn} onPress={onAccept} activeOpacity={0.85}>
+            <Ionicons name="logo-whatsapp" size={20} color="#fff" />
+            <Text style={bm.acceptBtnTxt}>  Accept — Contact Admin</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity style={bm.declineBtn} onPress={onDecline} activeOpacity={0.85}>
+            <Text style={bm.declineBtnTxt}>Decline</Text>
+          </TouchableOpacity>
+
+          <Text style={bm.note}>Admin will share client details after confirming</Text>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -294,7 +468,7 @@ function SupportMenu({ visible, onClose, onLiveChat }: {
                 <Ionicons
                   name={item.icon}
                   size={22}
-                  color={item.icon === "logo-whatsapp" ? "#25D366" : "#f97316"}
+                  color={item.icon === "logo-whatsapp" ? "#25D366" : "#FF6B00"}
                 />
               </View>
               <View style={{ flex: 1 }}>
@@ -340,7 +514,7 @@ function NavDrawer({ visible, onClose, onNotifications, onProfile, onSupport, on
           <View>
             {topItems.map(item => (
               <TouchableOpacity key={item.label} style={nd.item} activeOpacity={0.7} onPress={item.action}>
-                <View style={nd.iconWrap}><Ionicons name={item.icon} size={18} color="#f97316" /></View>
+                <View style={nd.iconWrap}><Ionicons name={item.icon} size={18} color="#FF6B00" /></View>
                 <Text style={nd.itemLabel}>{item.label}</Text>
                 <Ionicons name="chevron-forward" size={16} color="#4B5563" />
               </TouchableOpacity>
@@ -350,7 +524,7 @@ function NavDrawer({ visible, onClose, onNotifications, onProfile, onSupport, on
           <View>
             {midItems.map(item => (
               <TouchableOpacity key={item.label} style={nd.item} activeOpacity={0.7} onPress={item.action}>
-                <View style={nd.iconWrap}><Ionicons name={item.icon} size={18} color="#f97316" /></View>
+                <View style={nd.iconWrap}><Ionicons name={item.icon} size={18} color="#FF6B00" /></View>
                 <Text style={nd.itemLabel}>{item.label}</Text>
                 <Ionicons name="chevron-forward" size={16} color="#4B5563" />
               </TouchableOpacity>
@@ -396,7 +570,7 @@ function ActiveJobWarningModal({ visible, onStayOffline, onGoOnline }: {
 }
 
 // ─── Missed Job Card ─────────────────────────────────────────────────────────
-const CARD_COLORS = ['#FF6B00','#9B59B6','#00BCD4','#E91E63','#4CAF50'];
+const CARD_COLORS = ['#FF6B00']; // single brand color — no more rotating rainbow accents
 function timeAgo(dateStr: string) {
   const diff = Date.now() - new Date(dateStr).getTime();
   const h = Math.floor(diff / 3600000);
@@ -456,7 +630,7 @@ function UpgradeBottomSheet({ job, onClose, onUpgrade }: { job: any; onClose: ()
           <Text style={mj.sheetTitle}>You're missing real money</Text>
           <Text style={mj.sheetSub}>
             This {job?.skill || 'artisan'} job paid{' '}
-            <Text style={{ color: '#FFB800', fontWeight: '700' }}>
+            <Text style={{ color: '#FFC107', fontWeight: '700' }}>
               ₦{Number(job?.budget || 0).toLocaleString()}+
             </Text>. Pro artisans got it instantly. You didn't.
           </Text>
@@ -515,6 +689,16 @@ function ArtisanDashboard({ artisan, token }: any) {
   const [selectedMissedJob,setSelectedMissedJob]= useState<any>(null);
   const [locationGranted, setLocationGranted] = useState<boolean | null>(null);
   const [locationBlocked, setLocationBlocked] = useState(false);
+  // ── Booking request state — moved here from AlertsScreen so the modal
+  // fires regardless of which tab the artisan currently has open ──────────
+  const [bookingAlert,     setBookingAlert]     = useState<any | null>(null);
+
+  const [myPromotion,      setMyPromotion]      = useState<any>(null);
+  const [loadingPromotion, setLoadingPromotion]  = useState(true);
+  const [showAdvertise,    setShowAdvertise]     = useState(false);
+  const [showPromoteService, setShowPromoteService] = useState(false);
+  const [showMyAds, setShowMyAds] = useState(false);
+  const [showPerformance, setShowPerformance] = useState(false);
 
   const beepInterval = useRef<ReturnType<typeof setInterval> | null>(null);
   const snoozeTimer  = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -559,12 +743,12 @@ useEffect(() => {
   }, [online]);
 
   const stopBeep = () => {
-    if (beepInterval.current) { clearInterval(beepInterval.current); beepInterval.current = null; }
+    if (beepInterval.current) { clearInterval(beepInterval.current); beepInterval.current = null; } stopRingtone();
   };
   const startBeep = () => {
     stopBeep();
     playBeep();
-    beepInterval.current = setInterval(playBeep, 3000);
+    // ringtone loops by itself until stopBeep()
   };
 
   useEffect(() => {
@@ -579,9 +763,13 @@ useEffect(() => {
       setAlerts(prev => [{ ...job, id: jid, status: "pending" }, ...prev]);
     });
 
-    fetchAlerts();
+   fetchAlerts();
     fetchMissedJobs();
-    setupPushNotifications(token).catch(() => {});
+    fetchMyPromotion();
+   // AFTER — logs the real error so you can see what's failing
+setupPushNotifications(token).catch((err) => {
+  console.error("[Push] FAILED:", err);
+});
     const removeSub = setupNotificationListeners((_jobId: any) => { fetchAlerts(); });
 
     // ── job_taken: another artisan accepted — stop beep and dismiss popup ──
@@ -609,15 +797,34 @@ useEffect(() => {
       }
     });
 
+    // ── New booking request — moved here from AlertsScreen. This listener
+    // now lives on the always-mounted Dashboard, so the Accept/Decline modal
+    // fires no matter which tab the artisan currently has open ────────────
+    const unsubBooking = socketService.onNewBooking((booking: any) => {
+      setBookingAlert(booking);
+      setAlerts(prev => [{
+        id:         `booking_${booking.booking_id}`,
+        title:      `📅 New Booking — ${booking.trade || "Service Request"}`,
+        message:    `${booking.client_name} needs ${booking.trade} in ${booking.lga}`,
+        lga:        booking.lga,
+        budget:     null,
+        type:       "booking",
+        read:       false,
+        created_at: new Date().toLocaleTimeString(),
+        booking,
+      }, ...prev]);
+    });
+
     return () => {
       unsubMissedJob();
       unsubJobAlert();
       unsubJobTaken();
+      unsubBooking();
       removeSub();
       stopBeep();
       if (snoozeTimer.current) clearTimeout(snoozeTimer.current);
     };
-  }, []);
+  }, [artisan?.id]);
 
   const fetchAlerts = async () => {
     try {
@@ -627,7 +834,10 @@ useEffect(() => {
       if (Array.isArray(data.alerts))    jobs = data.alerts;
       else if (Array.isArray(data.jobs)) jobs = data.jobs;
       else if (Array.isArray(data))      jobs = data;
-      setAlerts(jobs);
+      // Preserve any booking-type alerts already in state — this endpoint
+      // only ever returns job alerts, so a plain overwrite would silently
+      // drop booking requests every time this refreshes.
+      setAlerts(prev => [...prev.filter(a => a.type === "booking"), ...jobs]);
     } catch {}
   };
 
@@ -644,6 +854,16 @@ useEffect(() => {
         setMissedEarnings(data.potentialEarnings || 0);
       }
     } catch {}
+  };
+
+  const fetchMyPromotion = async () => {
+    try {
+      const res  = await fetch(`${API}/featured/my-promotion`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (data.success) setMyPromotion(data.promotion ? { ...data.promotion, analytics: data.analytics } : null);
+    } catch {} finally {
+      setLoadingPromotion(false);
+    }
   };
 
   const handleAccept = async () => {
@@ -688,6 +908,32 @@ useEffect(() => {
       }).catch(() => {});
     }
     setPendingJob(null);
+  };
+
+  // ── Booking accept/decline — moved here from AlertsScreen ────────────────
+  const acceptBooking = (booking: any) => {
+    const msg = encodeURIComponent(
+      `Hi Zuno Admin 👋\n\nI'm accepting a booking:\n\n` +
+      `👤 Client: ${booking.client_name}\n` +
+      `🔧 Trade: ${booking.trade}\n` +
+      `📍 Area: ${booking.lga}\n` +
+      `📝 Job: ${booking.job_desc || "Not specified"}\n\n` +
+      `Please share the client's contact so I can proceed. Thank you!`
+    );
+    Linking.openURL(`https://wa.me/${ADMIN_WA}?text=${msg}`);
+    setBookingAlert(null);
+  };
+
+  const declineBooking = async (booking: any) => {
+    try {
+      await fetch(`${API}/booking/${booking.booking_id}/status`, {
+        method:  "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ status: "cancelled" }),
+      });
+    } catch {}
+    setBookingAlert(null);
+    setAlerts(prev => prev.filter(a => a.id !== `booking_${booking.booking_id}`));
   };
 
   const toggleOnline = async (val: boolean) => {
@@ -739,13 +985,17 @@ useEffect(() => {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([fetchAlerts(), fetchMissedJobs(), refreshArtisanData()]);
+   await Promise.all([fetchAlerts(), fetchMissedJobs(), fetchMyPromotion(), refreshArtisanData()]);
     setRefreshing(false);
   };
 
   const isBasic    = !artisan?.subscription_plan || artisan.subscription_plan === 'basic';
   const photoUri   = artisan?.profile_photo || artisan?.photo || null;
-  const unreadCount   = alerts.filter((a: any) => a.status === "pending" || !a.read).length;
+  // Job-alerts-only view for the dashboard's "Recent Job Alerts" section —
+  // booking alerts now live in the Notifications bell instead, so they're
+  // filtered out here to avoid showing up twice in different shapes.
+  const jobAlertsOnly = alerts.filter((a: any) => a.type !== "booking");
+  const unreadCount   = alerts.filter((a: any) => a.type !== "booking" && (a.status === "pending" || !a.read)).length;
   const topBarPadding = insets.top + 12;
 
   // An active-job conversation, synthesized locally so it shows up in the
@@ -768,7 +1018,7 @@ if (locationGranted === null) {
     return (
       <View style={[d.root, { alignItems: "center", justifyContent: "center" }]}>
         <StatusBar barStyle="light-content" />
-        <ActivityIndicator color="#f97316" size="large" />
+        <ActivityIndicator color="#FF6B00" size="large" />
         <Text style={{ color: "#888", marginTop: 16, fontSize: 14 }}>Checking location access...</Text>
       </View>
     );
@@ -778,7 +1028,7 @@ if (locationGranted === null) {
     return (
       <View style={[d.root, { alignItems: "center", justifyContent: "center", padding: 28 }]}>
         <StatusBar barStyle="light-content" />
-        <Ionicons name="location" size={64} color="#f97316" />
+        <Ionicons name="location" size={64} color="#FF6B00" />
         <Text style={{ color: "#fff", fontSize: 20, fontWeight: "800", marginTop: 20, textAlign: "center" }}>
           Location Required
         </Text>
@@ -788,7 +1038,7 @@ if (locationGranted === null) {
             : "Zuno needs your location to match you with nearby jobs and show customers how far away you are. Please enable location access to continue."}
         </Text>
         <TouchableOpacity
-          style={{ backgroundColor: "#f97316", borderRadius: 14, paddingVertical: 16, paddingHorizontal: 32, marginTop: 28 }}
+          style={{ backgroundColor: "#FF6B00", borderRadius: 14, paddingVertical: 16, paddingHorizontal: 32, marginTop: 28 }}
           onPress={locationBlocked ? () => Linking.openSettings() : captureAndSendLocation}
           activeOpacity={0.85}>
           <Text style={{ color: "#fff", fontWeight: "800", fontSize: 16 }}>
@@ -800,7 +1050,7 @@ if (locationGranted === null) {
   }
   return (
     <View style={d.root}>
-      <StatusBar barStyle="light-content" backgroundColor="#f97316" translucent />
+      <StatusBar barStyle="light-content" backgroundColor="#FF6B00" translucent />
       {pendingJob && (
         <JobAlertPopup
           job={pendingJob}
@@ -815,7 +1065,21 @@ if (locationGranted === null) {
           }}
         />
       )}
-      {showBell   && <NotificationBell alerts={alerts} onClose={() => setShowBell(false)} />}
+      {showBell && (
+        <NotificationBell
+          alerts={alerts}
+          onClose={() => setShowBell(false)}
+          onBookingTap={(booking) => { setShowBell(false); setBookingAlert(booking); }}
+        />
+      )}
+      {bookingAlert && (
+        <BookingAlertModal
+          booking={bookingAlert}
+          onClose={() => setBookingAlert(null)}
+          onAccept={() => acceptBooking(bookingAlert)}
+          onDecline={() => declineBooking(bookingAlert)}
+        />
+      )}
       <SupportMenu visible={showSupportMenu} onClose={() => setShowSupportMenu(false)} onLiveChat={() => router.push("/support")} />
       <ActiveJobWarningModal
         visible={showActiveJobWarn}
@@ -835,25 +1099,23 @@ if (locationGranted === null) {
       )}
       <View style={[d.topBar, { paddingTop: topBarPadding }]}>
         <Text style={d.topBarBrand}>Zuno</Text>
-        <TouchableOpacity
-          style={d.chatBtnWrap}
-          activeOpacity={0.85}
-          onPress={() => { setMessagesAutoRoom(null); setShowMessages(true); }}
-        >
-          <View style={d.chatBtn}>
-            <Ionicons name="chatbubble-ellipses" size={16} color="#fff" />
-            <Text style={d.chatBtnTxt}>Chat</Text>
-            {unreadCount > 0 && (
-              <View style={d.chatBadge}>
-                <Text style={d.chatBadgeTxt}>{unreadCount > 99 ? "99+" : unreadCount}</Text>
-              </View>
-            )}
-          </View>
-        </TouchableOpacity>
+        
         <View style={{ flex: 1 }} />
-        <TouchableOpacity style={d.menuBtn} onPress={() => setShowDrawer(true)} activeOpacity={0.8}>
-          <Ionicons name="menu" size={22} color="#fff" />
-        </TouchableOpacity>
+<TouchableOpacity
+  style={[d.menuBtn, { marginRight: 8 }]}
+  onPress={() => setShowMyAds(true)}
+  activeOpacity={0.8}
+>
+  <Ionicons name="megaphone-outline" size={20} color="#fff" />
+  {myPromotion?.status === "active" && (
+    <View style={{ position: "absolute", top: -2, right: -2, backgroundColor: "#FF6B00", borderRadius: 8, minWidth: 16, height: 16, alignItems: "center", justifyContent: "center", paddingHorizontal: 3 }}>
+      <Text style={{ color: "#fff", fontSize: 9, fontWeight: "bold" }}>1</Text>
+    </View>
+  )}
+</TouchableOpacity>
+<TouchableOpacity style={d.menuBtn} onPress={() => setShowDrawer(true)} activeOpacity={0.8}>
+  <Ionicons name="menu" size={22} color="#fff" />
+</TouchableOpacity>
       </View>
       <NavDrawer
         visible={showDrawer}
@@ -876,10 +1138,34 @@ if (locationGranted === null) {
         onClose={() => setShowSettings(false)}
         onLogout={() => { setShowSettings(false); /* TODO: wire to your real logout, e.g. logoutArtisan() from useAuth() */ }}
       />
+        <AdvertiseScreen
+        visible={showAdvertise}
+        onClose={() => setShowAdvertise(false)}
+        artisan={artisan}
+        token={token}
+        onActivated={fetchMyPromotion}
+      />
+      <PromoteServiceScreen
+        visible={showPromoteService}
+        onClose={() => setShowPromoteService(false)}
+        artisan={artisan}
+        token={token}
+        onActivated={fetchMyPromotion}
+      />
+      <MyAdsScreen
+  visible={showMyAds}
+  onClose={() => setShowMyAds(false)}
+  token={token}
+/>
+      <PerformanceScreen
+  visible={showPerformance}
+  onClose={() => setShowPerformance(false)}
+  promotion={myPromotion}
+/>
       <ScrollView
         showsVerticalScrollIndicator={false}
         contentContainerStyle={{ paddingBottom: 40 }}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#f97316" />}>
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FF6B00" />}>
         {acceptedInfo && (
           <AcceptedJobCard
             clientName={acceptedInfo.clientName}
@@ -926,9 +1212,9 @@ if (locationGranted === null) {
         </View>
         <View style={d.statsRow}>
           {[
-            { num: artisan?.jobs_completed ?? "0",   lbl: "Jobs\nCompleted", color: "#f97316" },
-            { num: artisan?.rating         ?? "0.0", lbl: "Star Rating",     color: "#facc15" },
-            { num: artisan?.total_reviews  ?? "0",   lbl: "Total\nReviews",  color: "#60a5fa" },
+            { num: artisan?.jobs_completed ?? "0",   lbl: "Jobs\nCompleted", color: "#FF6B00" },
+            { num: artisan?.rating         ?? "0.0", lbl: "Star Rating",     color: "#FFC107" },
+            { num: artisan?.total_reviews  ?? "0",   lbl: "Total\nReviews",  color: "#FFFFFF" },
           ].map((st, i) => (
             <View key={i} style={d.statBox}>
               <Text style={[d.statNum, { color: st.color }]}>{st.num}{i === 1 ? "★" : ""}</Text>
@@ -955,17 +1241,101 @@ if (locationGranted === null) {
             </TouchableOpacity>
           </View>
         )}
+
+           <FeaturedArtisanCard
+  promotion={myPromotion}
+  loading={loadingPromotion}
+  onPromote={() => setShowAdvertise(true)}
+  onViewPerformance={() => setShowPerformance(true)}
+/>
+
+<TouchableOpacity
+  style={{
+    marginHorizontal: 16, marginTop: 4, marginBottom: 4,
+    borderWidth: 1.5, borderColor: "#FF6B00", borderStyle: "dashed",
+    borderRadius: 14, padding: 16,
+    flexDirection: "row", alignItems: "center", gap: 12,
+  }}
+  onPress={() => setShowPromoteService(true)}
+  activeOpacity={0.85}
+>
+  <Ionicons name="add-circle" size={22} color="#FF6B00" />
+  <View style={{ flex: 1 }}>
+    <Text style={{ color: "#FF6B00", fontWeight: "800", fontSize: 14 }}>Promote Another Service</Text>
+    <Text style={{ color: "#888", fontSize: 12, marginTop: 2 }}>Promote another skill and get more jobs</Text>
+  </View>
+  <Ionicons name="chevron-forward" size={18} color="#FF6B00" />
+</TouchableOpacity>
+
+        <View style={{ marginHorizontal: 16, marginTop: 20, marginBottom: 4 }}>
+          <Text style={{ color: "#fff", fontSize: 17, fontWeight: "900", marginBottom: 12 }}>Quick Access</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between" }}>
+            <TouchableOpacity
+              style={qa.card}
+              activeOpacity={0.8}
+              onPress={() => { setMessagesAutoRoom(null); setShowMessages(true); }}
+            >
+              <View style={qa.iconWrap}>
+                <Ionicons name="chatbubble-ellipses" size={22} color="#FF6B00" />
+              </View>
+              <Text style={qa.label}>Chats</Text>
+              <Text style={qa.sub}>Message your clients</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={qa.card}
+              activeOpacity={0.8}
+              onPress={() => setShowBell(true)}
+            >
+              <View style={qa.iconWrap}>
+                <Ionicons name="notifications" size={22} color="#FF6B00" />
+                {unreadCount > 0 && (
+                  <View style={qa.badge}>
+                    <Text style={qa.badgeTxt}>{unreadCount > 9 ? "9+" : unreadCount}</Text>
+                  </View>
+                )}
+              </View>
+              <Text style={qa.label}>Notifications</Text>
+              <Text style={qa.sub}>Jobs & booking alerts</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={qa.card}
+              activeOpacity={0.8}
+              onPress={() => router.push('/plans')}
+            >
+              <View style={qa.iconWrap}>
+                <Ionicons name="star" size={22} color="#FF6B00" />
+              </View>
+              <Text style={qa.label}>Premium Plan</Text>
+              <Text style={qa.sub}>Upgrade for priority jobs</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={qa.card}
+              activeOpacity={0.8}
+              onPress={() => setShowSupportMenu(true)}
+            >
+              <View style={qa.iconWrap}>
+                <Ionicons name="help-buoy" size={22} color="#FF6B00" />
+              </View>
+              <Text style={qa.label}>Support</Text>
+              <Text style={qa.sub}>Get help fast</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
         <View style={d.section}>
           <View style={d.sectionRow}>
             <Text style={d.sectionTitle}>Recent Job Alerts</Text>
             <TouchableOpacity onPress={fetchAlerts}><Text style={d.sectionLink}>Refresh 🔄</Text></TouchableOpacity>
           </View>
-          {alerts.length === 0 ? (
+          {jobAlertsOnly.length === 0 ? (
             <View style={d.emptyBox}>
               <Text style={d.emptyEmoji}>📋</Text>
               <Text style={d.emptyText}>No alerts yet. Toggle ON to start receiving jobs.</Text>
             </View>
-          ) : alerts.slice(0, 5).map((alert: any, i: number) => (
+          ) : jobAlertsOnly.slice(0, 5).map((alert: any, i: number) => (
             <View key={alert.id ?? i} style={d.alertRow}>
               <View style={d.alertDot} />
               <View style={{ flex: 1 }}>
@@ -1047,15 +1417,78 @@ if (locationGranted === null) {
   );
 }
 
-// ─── Main Artisan Screen ──────────────────────────────────────────────────────
+// ─── Skill Picker Modal — two-level: categories → services ───────────────────
+function SkillPickerModal({ visible, categories, onSelect, onClose }: {
+  visible: boolean; categories: any[]; onSelect: (v: string) => void; onClose: () => void;
+}) {
+  const [activeCat, setActiveCat] = useState<any>(null);
+
+  useEffect(() => {
+    if (!visible) setActiveCat(null);
+  }, [visible]);
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={s.overlay}>
+        <View style={s.sheet}>
+          <View style={s.sheetHdr}>
+            {activeCat ? (
+              <TouchableOpacity onPress={() => setActiveCat(null)} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Ionicons name="chevron-back" size={18} color="#FF6B00" />
+                <Text style={[s.sheetHdrTxt, { color: "#FF6B00" }]}>All Categories</Text>
+              </TouchableOpacity>
+            ) : (
+              <Text style={s.sheetHdrTxt}>Select Your Skill</Text>
+            )}
+            <TouchableOpacity onPress={onClose}><Ionicons name="close" size={22} color="#888" /></TouchableOpacity>
+          </View>
+          <ScrollView>
+            {!activeCat ? (
+              categories.map((cat: any) => (
+                <TouchableOpacity key={cat.slug} style={s.sheetItem} onPress={() => setActiveCat(cat)}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      <Text style={{ fontSize: 18 }}>{iconEmoji(cat.icon)}</Text>
+                      <Text style={s.sheetItemTxt}>{cat.label}</Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color="#555" />
+                  </View>
+                </TouchableOpacity>
+              ))
+            ) : (
+              (activeCat.services || []).map((svc: any) => (
+                <TouchableOpacity key={svc.id ?? svc.slug} style={s.sheetItem} onPress={() => { onSelect(svc.label); onClose(); }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                    <Text style={{ fontSize: 18 }}>{svc.emoji || "🔧"}</Text>
+                    <Text style={s.sheetItemTxt}>{svc.label}</Text>
+                  </View>
+                </TouchableOpacity>
+              ))
+            )}
+          </ScrollView>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 export default function ArtisanScreen() {
-  const { loginArtisan, artisanToken, artisanData } = useAuth();
-  const [tab,           setTab]           = useState<"register" | "login">("register");
+const { loginArtisan, artisanToken, artisanData, loginAdmin } = useAuth();
+  const { categories: zunoCategories, cities: zunoCities } = useZunoCatalog();
+  const params = useLocalSearchParams<{ tab?: string; phone?: string }>();
+  const initialTab: "register" | "login" = params.tab === "login" ? "login" : "register";
+  const [tab,           setTab]           = useState<"register" | "login">(initialTab);
   const [regStep,       setRegStep]       = useState<1 | 2 | 3>(1);
-  const [form,          setForm]          = useState({ name: "", phone: "", email: "", skill: "", lga: "", address: "", experience: "", password: "" });
+  const [form,          setForm]          = useState({ name: "", phone: params.phone || "", email: "", skill: "", lga: "", address: "", experience: "", password: "" });
   const [loginForm,     setLoginForm]     = useState({ email: "", password: "" });
   const [loading,       setLoading]       = useState(false);
-  const [message,       setMessage]       = useState("");
+  const [message,       setMessage]       = useState(
+    params.tab === "login"
+      ? "Welcome back! Enter your email and password to log in."
+      : params.phone
+        ? "Phone verified — complete the form below to finish registering."
+        : ""
+  );
   const [msgOk,         setMsgOk]         = useState(true);
   const [showSkill,     setShowSkill]     = useState(false);
   const [showLga,       setShowLga]       = useState(false);
@@ -1204,11 +1637,34 @@ export default function ArtisanScreen() {
   };
 
   // ── Login ─────────────────────────────────────────────────────────────────
+  // NOTE: This single form silently checks BOTH admin and artisan credentials.
+  // There is no visible admin login anywhere — a device with admin credentials
+  // simply lands on the admin dashboard, an artisan lands on theirs. Nothing
+  // in the UI reveals that an admin path exists at all.
   const handleLogin = async () => {
     if (!loginForm.email || !loginForm.password) {
       setMessage("Please enter email and password."); setMsgOk(false); return;
     }
     setLoading(true); setMessage("");
+
+    try {
+      // Try admin login first — silent, no UI difference if it fails
+      const adminRes = await fetch(`${API}/admin/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: loginForm.email, password: loginForm.password }),
+      });
+      const adminData = await adminRes.json();
+      if (adminData.success && adminData.token) {
+        await loginAdmin(adminData.token, adminData.admin);
+        setLoading(false);
+        return; // _layout.tsx will route to admin dashboard automatically
+      }
+    } catch {
+      // Admin check failing silently is expected for every non-admin login —
+      // fall through to the normal artisan flow below.
+    }
+
     try {
       const res  = await fetch(`${API}/artisan/login`, {
         method: "POST",
@@ -1251,20 +1707,20 @@ export default function ArtisanScreen() {
           <View style={{ alignItems: "center" }}>
             <View style={{
               width: 30, height: 30, borderRadius: 15,
-              backgroundColor: regStep >= n ? "#f97316" : "#222",
-              borderWidth: 2, borderColor: regStep >= n ? "#f97316" : "#444",
+              backgroundColor: regStep >= n ? "#FF6B00" : "#222",
+              borderWidth: 2, borderColor: regStep >= n ? "#FF6B00" : "#444",
               alignItems: "center", justifyContent: "center",
             }}>
               <Text style={{ color: regStep > n ? "#fff" : regStep === n ? "#fff" : "#555", fontSize: 12, fontWeight: "800" }}>
                 {regStep > n ? "✓" : String(n)}
               </Text>
             </View>
-            <Text style={{ color: regStep >= n ? "#f97316" : "#555", fontSize: 10, fontWeight: "700", marginTop: 3 }}>
+            <Text style={{ color: regStep >= n ? "#FF6B00" : "#555", fontSize: 10, fontWeight: "700", marginTop: 3 }}>
               {n === 1 ? "Info" : n === 2 ? "Photo" : "Work"}
             </Text>
           </View>
           {n < 3 && (
-            <View style={{ flex: 1, height: 2, backgroundColor: regStep > n ? "#f97316" : "#333", marginHorizontal: 6, marginBottom: 14 }} />
+            <View style={{ flex: 1, height: 2, backgroundColor: regStep > n ? "#FF6B00" : "#333", marginHorizontal: 6, marginBottom: 14 }} />
           )}
         </View>
       ))}
@@ -1274,9 +1730,8 @@ export default function ArtisanScreen() {
   return (
     <View style={s.root}>
       <StatusBar barStyle="light-content" />
-      <PickerModal visible={showSkill} items={SKILLS} onSelect={(v: string) => setForm({ ...form, skill: v })} onClose={() => setShowSkill(false)} />
-      <PickerModal visible={showLga}   items={LGAS}   onSelect={(v: string) => setForm({ ...form, lga: v })}   onClose={() => setShowLga(false)} />
-
+            <SkillPickerModal visible={showSkill} categories={zunoCategories} onSelect={(v: string) => setForm({ ...form, skill: v })} onClose={() => setShowSkill(false)} />
+      <PickerModal visible={showLga}   items={zunoCities}   onSelect={(v: string) => setForm({ ...form, lga: v })}   onClose={() => setShowLga(false)} />
       <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         <View style={s.header}>
           <View style={s.headerIcon}><Ionicons name="construct" size={28} color="#fff" /></View>
@@ -1372,7 +1827,7 @@ export default function ArtisanScreen() {
                     <Text style={s.btnTxt}>Continue → Add Photo</Text>
                   </TouchableOpacity>
                   <TouchableOpacity onPress={() => { setTab("login"); setMessage(""); }}>
-                    <Text style={s.switchTxt}>Already have an account? <Text style={{ color: "#f97316" }}>Login here</Text></Text>
+                    <Text style={s.switchTxt}>Already have an account? <Text style={{ color: "#FF6B00" }}>Login here</Text></Text>
                   </TouchableOpacity>
                 </>
               )}
@@ -1381,7 +1836,7 @@ export default function ArtisanScreen() {
               {regStep === 2 && (
                 <>
                   <Text style={{ color: "#fff", fontSize: 17, fontWeight: "800", textAlign: "center", marginBottom: 6 }}>
-                    Profile Photo <Text style={{ color: "#f97316" }}>★ Required</Text>
+                    Profile Photo <Text style={{ color: "#FF6B00" }}>★ Required</Text>
                   </Text>
                   <Text style={{ color: "#888", fontSize: 13, textAlign: "center", marginBottom: 20, lineHeight: 20 }}>
                    Take a fresh selfie now — no gallery uploads allowed. This keeps your profile genuine.
@@ -1389,17 +1844,17 @@ export default function ArtisanScreen() {
                   <TouchableOpacity
                     onPress={pickProfilePhoto}
                     activeOpacity={0.8}
-                    style={{ borderWidth: 2, borderColor: "rgba(249,115,22,0.5)", borderStyle: "dashed", borderRadius: 16, padding: 28, alignItems: "center", backgroundColor: "rgba(249,115,22,0.03)", marginBottom: 16 }}>
+                    style={{ borderWidth: 2, borderColor: "rgba(255,107,0,0.5)", borderStyle: "dashed", borderRadius: 16, padding: 28, alignItems: "center", backgroundColor: "rgba(255,107,0,0.03)", marginBottom: 16 }}>
                     {profilePhoto ? (
                       <>
-                        <Image source={{ uri: profilePhoto.uri }} style={{ width: 100, height: 100, borderRadius: 50, borderWidth: 3, borderColor: "#f97316", marginBottom: 10 }} />
+                        <Image source={{ uri: profilePhoto.uri }} style={{ width: 100, height: 100, borderRadius: 50, borderWidth: 3, borderColor: "#FF6B00", marginBottom: 10 }} />
                         <Text style={{ color: "#22c55e", fontWeight: "700", fontSize: 14 }}>✅ Photo selected!</Text>
                         <Text style={{ color: "#888", fontSize: 12, marginTop: 4 }}>Tap to change</Text>
                       </>
                     ) : (
                       <>
                         <Text style={{ fontSize: 52, marginBottom: 10 }}>🤳</Text>
-                       <Text style={{ color: "#f97316", fontWeight: "700", fontSize: 15 }}>Tap to take your photo</Text>
+                       <Text style={{ color: "#FF6B00", fontWeight: "700", fontSize: 15 }}>Tap to take your photo</Text>
                        <Text style={{ color: "#888", fontSize: 12, marginTop: 6 }}>Camera only — no gallery uploads</Text>
                       </>
                     )}
@@ -1418,7 +1873,7 @@ export default function ArtisanScreen() {
               {regStep === 3 && (
                 <>
                   <Text style={{ color: "#fff", fontSize: 17, fontWeight: "800", textAlign: "center", marginBottom: 6 }}>
-                    Work Photos <Text style={{ color: "#f97316" }}>★ Required</Text>
+                    Work Photos <Text style={{ color: "#FF6B00" }}>★ Required</Text>
                   </Text>
                   <Text style={{ color: "#888", fontSize: 13, textAlign: "center", marginBottom: 20, lineHeight: 20 }}>
                     Upload at least 1 photo of past work. More photos = more trust = more clients!
@@ -1438,9 +1893,9 @@ export default function ArtisanScreen() {
                       <TouchableOpacity
                         onPress={pickWorkPhotos}
                         activeOpacity={0.8}
-                        style={{ width: 90, height: 90, borderRadius: 10, borderWidth: 2, borderColor: "rgba(249,115,22,0.4)", borderStyle: "dashed", backgroundColor: "rgba(249,115,22,0.03)", alignItems: "center", justifyContent: "center" }}>
-                        <Text style={{ fontSize: 28, color: "#f97316" }}>+</Text>
-                        <Text style={{ color: "#f97316", fontSize: 11, marginTop: 2 }}>Add Photos</Text>
+                        style={{ width: 90, height: 90, borderRadius: 10, borderWidth: 2, borderColor: "rgba(255,107,0,0.4)", borderStyle: "dashed", backgroundColor: "rgba(255,107,0,0.03)", alignItems: "center", justifyContent: "center" }}>
+                        <Text style={{ fontSize: 28, color: "#FF6B00" }}>+</Text>
+                        <Text style={{ color: "#FF6B00", fontSize: 11, marginTop: 2 }}>Add Photos</Text>
                       </TouchableOpacity>
                     )}
                   </View>
@@ -1469,7 +1924,7 @@ export default function ArtisanScreen() {
                 {loading ? <ActivityIndicator color="#fff" /> : <Text style={s.btnTxt}>Login to Dashboard →</Text>}
               </TouchableOpacity>
               <TouchableOpacity onPress={() => { setTab("register"); setMessage(""); }}>
-                <Text style={s.switchTxt}>No account? <Text style={{ color: "#f97316" }}>Register here</Text></Text>
+                <Text style={s.switchTxt}>No account? <Text style={{ color: "#FF6B00" }}>Register here</Text></Text>
               </TouchableOpacity>
             </>
           )}
@@ -1495,19 +1950,52 @@ const ac = StyleSheet.create({
   waRow:      { flexDirection: "row", alignItems: "center", backgroundColor: "#0a2a14", borderRadius: 12, padding: 14, marginBottom: 10, gap: 10 },
   waEmoji:    { fontSize: 18 },
  waTxt:      { color: "#25D366", fontWeight: "bold", fontSize: 14, flex: 1 },
-  chatBtn:    { flexDirection: "row", alignItems: "center", justifyContent: "center", backgroundColor: "#f97316", borderRadius: 12, padding: 14, marginBottom: 10, gap: 8 },
+  chatBtn:    { flexDirection: "row", alignItems: "center", justifyContent: "center", backgroundColor: "#FF6B00", borderRadius: 12, padding: 14, marginBottom: 10, gap: 8 },
   chatBtnTxt: { color: "#fff", fontWeight: "800", fontSize: 15 },
   timerRow:   { flexDirection: "row", alignItems: "center" },
   timerTxt:   { color: "#555", fontSize: 11 },
 });
 
+const fa = StyleSheet.create({
+  card:            { backgroundColor: '#1a0f2e', margin: 16, marginTop: 10, borderRadius: 16, padding: 18, borderWidth: 1.5, borderColor: '#8B5CF6' },
+  row:             { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 10 },
+  iconCircle:      { width: 44, height: 44, borderRadius: 22, backgroundColor: 'rgba(139,92,246,0.18)', alignItems: 'center', justifyContent: 'center' },
+  title:           { color: '#A78BFA', fontWeight: '900', fontSize: 14, letterSpacing: 0.5 },
+  sub:             { color: '#888', fontSize: 12, marginTop: 4, lineHeight: 17 },
+  statusRow:       { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 12 },
+  dotRed:          { width: 8, height: 8, borderRadius: 4, backgroundColor: '#ef4444' },
+  statusTxtRed:    { color: '#ef4444', fontSize: 12, fontWeight: '700' },
+  dotYellow:       { width: 8, height: 8, borderRadius: 4, backgroundColor: '#eab308' },
+  statusTxtYellow: { color: '#eab308', fontSize: 12, fontWeight: '700' },
+  dotGreen:        { width: 8, height: 8, borderRadius: 4, backgroundColor: '#22c55e' },
+  statusTxtGreen:  { color: '#22c55e', fontSize: 12, fontWeight: '700' },
+  dotGrey:         { width: 8, height: 8, borderRadius: 4, backgroundColor: '#666' },
+  statusTxtGrey:   { color: '#888', fontSize: 12, fontWeight: '700' },
+  pendingTxt:      { color: '#888', fontSize: 12, lineHeight: 18 },
+  metaTxt:         { color: '#ccc', fontSize: 13, fontWeight: '600', marginBottom: 2 },
+  expiresTxt:      { color: '#888', fontSize: 11, marginBottom: 12 },
+  daysBadge:       { backgroundColor: 'rgba(139,92,246,0.15)', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6, alignItems: 'center', borderWidth: 1, borderColor: '#8B5CF6' },
+  daysBadgeTxt:    { color: '#A78BFA', fontWeight: '900', fontSize: 15 },
+  daysBadgeLbl:    { color: '#888', fontSize: 9 },
+  statsRow:        { flexDirection: 'row', gap: 8, marginBottom: 14 },
+  statBox:         { flex: 1, backgroundColor: 'rgba(255,255,255,0.03)', borderRadius: 10, padding: 10, alignItems: 'center' },
+  statNum:         { color: '#fff', fontWeight: '900', fontSize: 16 },
+  statLbl:         { color: '#777', fontSize: 9, marginTop: 2, textAlign: 'center' },
+  btnRow:          { flexDirection: 'row', gap: 10 },
+  ghostBtn:        { flex: 1, borderRadius: 12, paddingVertical: 12, alignItems: 'center', borderWidth: 1, borderColor: '#8B5CF6' },
+  ghostBtnTxt:     { color: '#A78BFA', fontWeight: '700', fontSize: 13 },
+  promoteBtn:      { backgroundColor: '#8B5CF6', borderRadius: 12, paddingVertical: 14, alignItems: 'center' },
+  promoteBtnSm:    { flex: 1, backgroundColor: '#8B5CF6', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
+  promoteBtnTxt:   { color: '#fff', fontWeight: '800', fontSize: 13 },
+});
+
 const pp = StyleSheet.create({
   overlay:      { flex: 1, backgroundColor: "rgba(0,0,0,0.75)", justifyContent: "center", alignItems: "center", padding: 20 },
-  card:         { backgroundColor: "#1a1a1a", borderRadius: 20, width: "100%", borderWidth: 2, borderColor: "#f97316", overflow: "hidden" },
+  card:         { backgroundColor: "#1a1a1a", borderRadius: 20, width: "100%", borderWidth: 2, borderColor: "#FF6B00", overflow: "hidden" },
   header:       { flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#111", padding: 16 },
   headerLeft:   { flexDirection: "row", alignItems: "center", gap: 10, flex: 1 },
-  bellIcon:     { width: 36, height: 36, borderRadius: 18, backgroundColor: "rgba(249,115,22,0.15)", alignItems: "center", justifyContent: "center" },
-  headerTitle:  { color: "#f97316", fontWeight: "bold", fontSize: 14, letterSpacing: 0.5 },
+  bellIcon:     { width: 36, height: 36, borderRadius: 18, backgroundColor: "rgba(255,107,0,0.15)", alignItems: "center", justifyContent: "center" },
+  headerTitle:  { color: "#FF6B00", fontWeight: "bold", fontSize: 14, letterSpacing: 0.5 },
   headerSub:    { color: "#888", fontSize: 11, marginTop: 1 },
   closeBtn:     { width: 30, height: 30, alignItems: "center", justifyContent: "center" },
   grid:         { flexDirection: "row", flexWrap: "wrap", padding: 16, gap: 12 },
@@ -1533,44 +2021,67 @@ const nb = StyleSheet.create({
   emptyEmoji: { fontSize: 32 },
   emptyTxt:   { color: "#888", fontSize: 13 },
   item:       { flexDirection: "row", padding: 14, borderBottomWidth: 1, borderBottomColor: "#222", gap: 10, alignItems: "flex-start" },
-  itemDot:    { width: 8, height: 8, borderRadius: 4, backgroundColor: "#f97316", marginTop: 5 },
+  itemDot:    { width: 8, height: 8, borderRadius: 4, backgroundColor: "#FF6B00", marginTop: 5 },
   itemTitle:  { color: "#fff", fontWeight: "bold", fontSize: 13, marginBottom: 2 },
   itemSub:    { color: "#22c55e", fontSize: 12 },
   itemTime:   { color: "#555", fontSize: 11, marginTop: 2 },
+  itemTapHint:{ color: "#FF6B00", fontSize: 11, fontWeight: "700", marginTop: 4 },
+});
+
+const bm = StyleSheet.create({
+  overlay:      { flex: 1, backgroundColor: "rgba(0,0,0,0.75)", justifyContent: "flex-end" },
+  sheet:        { backgroundColor: "#0f0f0f", borderTopLeftRadius: 28, borderTopRightRadius: 28, paddingHorizontal: 20, paddingBottom: 40, paddingTop: 8, borderWidth: 1, borderColor: "#1e1e1e" },
+  handle:       { width: 40, height: 4, backgroundColor: "#2a2a2a", borderRadius: 2, alignSelf: "center", marginBottom: 20 },
+  headerRow:    { flexDirection: "row", alignItems: "center", gap: 14, marginBottom: 20 },
+  headerIcon:   { width: 56, height: 56, borderRadius: 28, backgroundColor: "rgba(255,107,0,0.15)", alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "rgba(255,107,0,0.3)" },
+  headerTitle:  { color: "#fff", fontSize: 18, fontWeight: "900" },
+  headerSub:    { color: "#888", fontSize: 12, marginTop: 2 },
+  closeBtn:     { width: 34, height: 34, borderRadius: 17, backgroundColor: "#1a1a1a", alignItems: "center", justifyContent: "center" },
+  detailBox:    { backgroundColor: "#1a1a1a", borderRadius: 16, marginBottom: 14, borderWidth: 1, borderColor: "#2a2a2a" },
+  detailRow:    { flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 16, paddingVertical: 14, borderBottomWidth: 0.5, borderBottomColor: "#2a2a2a" },
+  detailLabel:  { color: "#555", fontSize: 11, fontWeight: "800", letterSpacing: 0.8 },
+  detailValue:  { color: "#fff", fontSize: 14, fontWeight: "700" },
+  privacyNote:  { flexDirection: "row", alignItems: "center", backgroundColor: "rgba(255,107,0,0.08)", borderRadius: 10, padding: 12, marginBottom: 16, borderWidth: 1, borderColor: "rgba(255,107,0,0.2)" },
+  privacyTxt:   { color: "#FF6B00", fontSize: 12, fontWeight: "600" },
+  acceptBtn:    { backgroundColor: "#25D366", borderRadius: 14, paddingVertical: 16, flexDirection: "row", alignItems: "center", justifyContent: "center", marginBottom: 10 },
+  acceptBtnTxt: { color: "#fff", fontWeight: "900", fontSize: 16 },
+  declineBtn:   { borderRadius: 14, paddingVertical: 14, alignItems: "center", borderWidth: 1, borderColor: "#2a2a2a", marginBottom: 12 },
+  declineBtnTxt:{ color: "#ef4444", fontWeight: "700", fontSize: 15 },
+  note:         { color: "#444", fontSize: 11, textAlign: "center" },
 });
 
 const aw = StyleSheet.create({
   overlay:      { flex: 1, backgroundColor: "rgba(0,0,0,0.85)", justifyContent: "center", alignItems: "center", padding: 24 },
-  sheet:        { backgroundColor: "#1a1a1a", borderRadius: 24, padding: 28, width: "100%", borderWidth: 1.5, borderColor: "#f97316", alignItems: "center" },
+  sheet:        { backgroundColor: "#1a1a1a", borderRadius: 24, padding: 28, width: "100%", borderWidth: 1.5, borderColor: "#FF6B00", alignItems: "center" },
   emoji:        { fontSize: 52, marginBottom: 14 },
   title:        { color: "#fff", fontSize: 20, fontWeight: "800", marginBottom: 10, textAlign: "center" },
   sub:          { color: "#888", fontSize: 14, lineHeight: 22, textAlign: "center", marginBottom: 24 },
-  onlineBtn:    { width: "100%", backgroundColor: "rgba(249,115,22,0.15)", borderRadius: 14, paddingVertical: 16, alignItems: "center", marginBottom: 10, borderWidth: 1.5, borderColor: "#f97316" },
-  onlineBtnTxt: { color: "#f97316", fontWeight: "800", fontSize: 16 },
+  onlineBtn:    { width: "100%", backgroundColor: "rgba(255,107,0,0.15)", borderRadius: 14, paddingVertical: 16, alignItems: "center", marginBottom: 10, borderWidth: 1.5, borderColor: "#FF6B00" },
+  onlineBtnTxt: { color: "#FF6B00", fontWeight: "800", fontSize: 16 },
   offlineBtn:   { width: "100%", backgroundColor: "rgba(255,255,255,0.06)", borderRadius: 14, paddingVertical: 14, alignItems: "center", borderWidth: 1, borderColor: "#333" },
   offlineBtnTxt:{ color: "#888", fontWeight: "600", fontSize: 15 },
 });
 
 const d = StyleSheet.create({
   root:           { flex: 1, backgroundColor: "#0a0a0a" },
-  topBar:         { backgroundColor: "#f97316", flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingBottom: 16, gap: 10 },
+  topBar:         { backgroundColor: "#FF6B00", flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingBottom: 16, gap: 10 },
   topBarBrand:    { color: "#fff", fontSize: 22, fontWeight: "900", letterSpacing: -0.5, flexShrink: 0 },
-  chatBtnWrap:    { shadowColor: "#7C3AED", shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.6, shadowRadius: 8, elevation: 6, flexShrink: 0 },
-  chatBtn:        { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "#5B34D6", paddingVertical: 8, paddingHorizontal: 14, borderRadius: 24, borderWidth: 1.5, borderColor: "rgba(255,255,255,0.35)" },
+  chatBtnWrap:    { shadowColor: "#000", shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.25, shadowRadius: 4, elevation: 4, flexShrink: 0 },
+  chatBtn:        { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "#181818", paddingVertical: 8, paddingHorizontal: 14, borderRadius: 24, borderWidth: 1.5, borderColor: "#FF6B00" },
   chatBtnTxt:     { color: "#fff", fontWeight: "700", fontSize: 14 },
-  chatBadge:      { backgroundColor: "#ef4444", borderRadius: 10, minWidth: 20, height: 20, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", marginLeft: 2, borderWidth: 1, borderColor: "rgba(255,255,255,0.85)" },
+  chatBadge:      { backgroundColor: "#FF6B00", borderRadius: 10, minWidth: 20, height: 20, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", marginLeft: 2, borderWidth: 1, borderColor: "rgba(255,255,255,0.85)" },
   chatBadgeTxt:   { color: "#fff", fontSize: 11, fontWeight: "800" },
   menuBtn:        { width: 40, height: 40, borderRadius: 10, backgroundColor: "#111111", alignItems: "center", justifyContent: "center", flexShrink: 0 },
-  bellBadge:      { position: "absolute", top: -2, right: -2, backgroundColor: "#ef4444", borderRadius: 8, minWidth: 16, height: 16, alignItems: "center", justifyContent: "center" },
+  bellBadge:      { position: "absolute", top: -2, right: -2, backgroundColor: "#FF6B00", borderRadius: 8, minWidth: 16, height: 16, alignItems: "center", justifyContent: "center" },
   bellBadgeTxt:   { color: "#fff", fontSize: 9, fontWeight: "bold" },
   avatarImg:      { width: 40, height: 40 },
   avatarInitial:  { color: "#fff", fontWeight: "bold", fontSize: 18 },
   greetCard:      { flexDirection: "row", alignItems: "center", backgroundColor: "#161616", margin: 16, borderRadius: 16, padding: 20, borderWidth: 1, borderColor: "#222" },
   greetSmall:     { color: "#888", fontSize: 13 },
   greetName:      { color: "#fff", fontSize: 22, fontWeight: "bold" },
-  greetSkill:     { color: "#f97316", fontSize: 13, fontWeight: "600", marginTop: 2 },
+  greetSkill:     { color: "#FF6B00", fontSize: 13, fontWeight: "600", marginTop: 2 },
   greetLga:       { color: "#888", fontSize: 12, marginTop: 2 },
-  avatarLarge:    { width: 64, height: 64, borderRadius: 32, backgroundColor: "#f97316", alignItems: "center", justifyContent: "center", overflow: "hidden" },
+  avatarLarge:    { width: 64, height: 64, borderRadius: 32, backgroundColor: "#FF6B00", alignItems: "center", justifyContent: "center", overflow: "hidden" },
   avatarLargeImg: { width: 64, height: 64 },
   card:           { backgroundColor: "#161616", margin: 16, marginTop: 0, borderRadius: 16, padding: 18, borderWidth: 1, borderColor: "#222" },
   cardRow:        { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 12 },
@@ -1580,31 +2091,31 @@ const d = StyleSheet.create({
   statusTxt:      { fontSize: 13, fontWeight: "600", flex: 1 },
   snoozeRow:      { flexDirection: "row", gap: 8, marginTop: 12, flexWrap: "wrap" },
   snoozeBtn:      { backgroundColor: "#222", borderRadius: 20, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, borderColor: "#333" },
-  snoozeBtnActive:{ backgroundColor: "rgba(249,115,22,0.1)", borderColor: "#f97316" },
+  snoozeBtnActive:{ backgroundColor: "rgba(255,107,0,0.1)", borderColor: "#FF6B00" },
   snoozeTxt:      { color: "#888", fontSize: 12, fontWeight: "bold" },
-  snoozeTxtActive:{ color: "#f97316" },
+  snoozeTxtActive:{ color: "#FF6B00" },
   statsRow:       { flexDirection: "row", gap: 10, marginHorizontal: 16, marginTop: 0 },
   statBox:        { flex: 1, backgroundColor: "#161616", borderRadius: 14, padding: 16, alignItems: "center", borderWidth: 1, borderColor: "#222" },
   statNum:        { fontSize: 22, fontWeight: "bold" },
   statLbl:        { color: "#888", fontSize: 10, marginTop: 4, textAlign: "center" },
-  planBadgeCard:  { flexDirection: "row", alignItems: "center", backgroundColor: "#0d2e1a", margin: 16, marginTop: 10, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: "#22c55e", gap: 12 },
+  planBadgeCard:  { flexDirection: "row", alignItems: "center", backgroundColor: "#1A0F00", margin: 16, marginTop: 10, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: "#FF6B00", gap: 12 },
   planBadgeEmoji: { fontSize: 28 },
-  planBadgeTitle: { color: "#22c55e", fontWeight: "bold", fontSize: 15 },
+  planBadgeTitle: { color: "#FFC107", fontWeight: "bold", fontSize: 15 },
   planBadgeSub:   { color: "#888", fontSize: 12 },
-  premiumCard:    { flexDirection: "row", alignItems: "center", backgroundColor: "#1a0800", margin: 16, marginTop: 10, borderRadius: 16, padding: 18, borderWidth: 1, borderColor: "#f97316" },
-  premiumTitle:   { color: "#f97316", fontSize: 16, fontWeight: "bold" },
+  premiumCard:    { flexDirection: "row", alignItems: "center", backgroundColor: "#1a0800", margin: 16, marginTop: 10, borderRadius: 16, padding: 18, borderWidth: 1, borderColor: "#FF6B00" },
+  premiumTitle:   { color: "#FF6B00", fontSize: 16, fontWeight: "bold" },
   premiumSub:     { color: "#888", fontSize: 12, marginTop: 2 },
-  upgradeBtn:     { backgroundColor: "#f97316", borderRadius: 20, paddingHorizontal: 18, paddingVertical: 10 },
+  upgradeBtn:     { backgroundColor: "#FF6B00", borderRadius: 20, paddingHorizontal: 18, paddingVertical: 10 },
   upgradeTxt:     { color: "#fff", fontWeight: "bold", fontSize: 13 },
   section:        { paddingHorizontal: 16, paddingTop: 20 },
   sectionRow:     { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 14 },
   sectionTitle:   { color: "#fff", fontSize: 17, fontWeight: "bold" },
-  sectionLink:    { color: "#f97316", fontSize: 13 },
+  sectionLink:    { color: "#FF6B00", fontSize: 13 },
   emptyBox:       { backgroundColor: "#161616", borderRadius: 14, padding: 28, alignItems: "center", borderWidth: 1, borderColor: "#222" },
   emptyEmoji:     { fontSize: 36, marginBottom: 8 },
   emptyText:      { color: "#888", textAlign: "center", fontSize: 13, lineHeight: 20 },
   alertRow:       { flexDirection: "row", alignItems: "flex-start", padding: 14, backgroundColor: "#161616", borderRadius: 12, marginBottom: 8, borderWidth: 1, borderColor: "#222", gap: 10 },
-  alertDot:       { width: 8, height: 8, borderRadius: 4, backgroundColor: "#f97316", marginTop: 5 },
+  alertDot:       { width: 8, height: 8, borderRadius: 4, backgroundColor: "#FF6B00", marginTop: 5 },
   alertTitle:     { color: "#fff", fontWeight: "bold", fontSize: 14, marginBottom: 2 },
   alertSub:       { color: "#888", fontSize: 12, lineHeight: 18 },
   alertMeta:      { color: "#22c55e", fontSize: 12, marginTop: 4 },
@@ -1617,7 +2128,7 @@ const sm = StyleSheet.create({
   sheetHandle:{ width: 40, height: 4, backgroundColor: "#333", borderRadius: 2, alignSelf: "center", marginBottom: 20 },
   sheetTitle: { color: "#888", fontSize: 11, fontWeight: "800", letterSpacing: 1.5, paddingHorizontal: 20, marginBottom: 8 },
   item:       { flexDirection: "row", alignItems: "center", paddingHorizontal: 20, paddingVertical: 16, borderBottomWidth: 1, borderBottomColor: "#222", gap: 14 },
-  iconBox:    { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(249,115,22,0.12)", alignItems: "center", justifyContent: "center" },
+  iconBox:    { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(255,107,0,0.12)", alignItems: "center", justifyContent: "center" },
   itemLabel:  { color: "#fff", fontSize: 15, fontWeight: "700" },
   itemSub:    { color: "#666", fontSize: 12, marginTop: 2 },
 });
@@ -1629,7 +2140,7 @@ const nd = StyleSheet.create({
   title:          { color: "#fff", fontSize: 18, fontWeight: "800" },
   closeBtn:       { width: 32, height: 32, borderRadius: 8, backgroundColor: "#1C1F29", alignItems: "center", justifyContent: "center" },
   item:           { flexDirection: "row", alignItems: "center", paddingVertical: 13 },
-  iconWrap:       { width: 34, height: 34, borderRadius: 10, backgroundColor: "rgba(249,115,22,0.12)", alignItems: "center", justifyContent: "center", marginRight: 12 },
+  iconWrap:       { width: 34, height: 34, borderRadius: 10, backgroundColor: "rgba(255,107,0,0.12)", alignItems: "center", justifyContent: "center", marginRight: 12 },
   iconWrapDanger: { backgroundColor: "rgba(239,68,68,0.12)" },
   itemLabel:      { flex: 1, color: "#E5E7EB", fontSize: 15, fontWeight: "600" },
   itemLabelDanger:{ color: "#EF4444" },
@@ -1647,10 +2158,10 @@ const mj = StyleSheet.create({
   counterNum:     { color: '#FF6B00', fontWeight: '900', fontSize: 22 },
   earningsRow:    { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
   moneyEmoji:     { fontSize: 16 },
-  earningsText:   { color: '#FFB800', fontWeight: '700', fontSize: 15 },
-  proLine:        { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#ffffff08', borderRadius: 8, padding: 10, borderLeftWidth: 3, borderLeftColor: '#FFB800' },
+  earningsText:   { color: '#FFC107', fontWeight: '700', fontSize: 15 },
+  proLine:        { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#ffffff08', borderRadius: 8, padding: 10, borderLeftWidth: 3, borderLeftColor: '#FFC107' },
   proLineEmoji:   { fontSize: 14 },
-  proLineTxt:     { color: '#FFB800', fontSize: 12, fontWeight: '600', flex: 1 },
+  proLineTxt:     { color: '#FFC107', fontSize: 12, fontWeight: '600', flex: 1 },
   card:           { backgroundColor: '#161616', borderRadius: 16, marginBottom: 12, borderWidth: 1, borderColor: '#2a2a2a', borderLeftWidth: 3, overflow: 'hidden' },
   cardTop:        { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, paddingBottom: 10 },
   skillIcon:      { width: 36, height: 36, borderRadius: 10, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
@@ -1669,8 +2180,8 @@ const mj = StyleSheet.create({
   timeTxt:        { color: '#555', fontSize: 12 },
   cardCta:        { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 12, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#2a2a2a' },
   ctaHint:        { color: '#666', fontSize: 11 },
-  ctaBadge:       { backgroundColor: '#FFB80015', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 },
-  ctaBadgeTxt:    { color: '#FFB800', fontSize: 11, fontWeight: '700' },
+  ctaBadge:       { backgroundColor: '#FFC10715', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 },
+  ctaBadgeTxt:    { color: '#FFC107', fontSize: 11, fontWeight: '700' },
   moreTxt:        { color: '#555', fontSize: 12, textAlign: 'center', paddingVertical: 12 },
   sheetOverlay:   { flex: 1, backgroundColor: 'rgba(0,0,0,0.75)', justifyContent: 'flex-end' },
   sheet:          { backgroundColor: '#161616', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 24, paddingBottom: 40, borderWidth: 1, borderColor: '#2a2a2a', borderBottomWidth: 0 },
@@ -1688,15 +2199,24 @@ const mj = StyleSheet.create({
   laterTxt:       { color: '#555', fontSize: 13 },
 });
 
+const qa = StyleSheet.create({
+  card:      { width: '48%', backgroundColor: '#161616', borderRadius: 14, borderWidth: 1, borderColor: '#222', padding: 14, marginBottom: 12 },
+  iconWrap:  { width: 40, height: 40, borderRadius: 12, backgroundColor: 'rgba(255,107,0,0.12)', alignItems: 'center', justifyContent: 'center', marginBottom: 10, position: 'relative' },
+  label:     { color: '#fff', fontSize: 14, fontWeight: '800', marginBottom: 2 },
+  sub:       { color: '#888', fontSize: 11.5 },
+  badge:     { position: 'absolute', top: -6, right: -6, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: '#ef4444', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4, borderWidth: 1.5, borderColor: '#161616' },
+  badgeTxt:  { color: '#fff', fontSize: 10, fontWeight: '900' },
+});
+
 const s = StyleSheet.create({
   root:            { flex: 1, backgroundColor: "#0a0a0a" },
   header:          { alignItems: "center", paddingTop: 60, paddingBottom: 24, paddingHorizontal: 20 },
-  headerIcon:      { width: 60, height: 60, borderRadius: 16, backgroundColor: "#f97316", alignItems: "center", justifyContent: "center", marginBottom: 14 },
+  headerIcon:      { width: 60, height: 60, borderRadius: 16, backgroundColor: "#FF6B00", alignItems: "center", justifyContent: "center", marginBottom: 14 },
   headerTitle:     { color: "#fff", fontSize: 26, fontWeight: "bold" },
   headerSub:       { color: "#888", fontSize: 14, marginTop: 4, textAlign: "center" },
   tabRow:          { flexDirection: "row", marginHorizontal: 20, backgroundColor: "#161616", borderRadius: 12, padding: 4, marginBottom: 24, borderWidth: 1, borderColor: "#222" },
   tab:             { flex: 1, paddingVertical: 13, alignItems: "center", borderRadius: 10 },
-  tabActive:       { backgroundColor: "#f97316" },
+  tabActive:       { backgroundColor: "#FF6B00" },
   tabTxt:          { color: "#555", fontWeight: "bold", fontSize: 15 },
   tabTxtActive:    { color: "#fff" },
   form:            { paddingHorizontal: 20, paddingBottom: 50 },
@@ -1706,7 +2226,7 @@ const s = StyleSheet.create({
   dropdown:        { backgroundColor: "#fff", borderRadius: 12, padding: 14, marginBottom: 14, borderWidth: 1, borderColor: "#ddd", flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   dropVal:         { color: "#000", fontSize: 15 },
   dropPh:          { color: "#aaa", fontSize: 15 },
-  btnOrange:       { backgroundColor: "#f97316", borderRadius: 14, paddingVertical: 17, alignItems: "center", marginTop: 8, marginBottom: 10 },
+  btnOrange:       { backgroundColor: "#FF6B00", borderRadius: 14, paddingVertical: 17, alignItems: "center", marginTop: 8, marginBottom: 10 },
   btnTxt:          { color: "#fff", fontWeight: "bold", fontSize: 16 },
   btnBack:         { backgroundColor: "transparent", borderRadius: 14, paddingVertical: 15, alignItems: "center", marginBottom: 16, borderWidth: 1, borderColor: "#333" },
   btnBackTxt:      { color: "#888", fontWeight: "bold", fontSize: 15 },
@@ -1718,10 +2238,10 @@ const s = StyleSheet.create({
   sheetHdrTxt:     { color: "#fff", fontSize: 16, fontWeight: "bold" },
   sheetItem:       { padding: 16, borderBottomWidth: 1, borderBottomColor: "#1e1e1e" },
   sheetItemTxt:    { color: "#fff", fontSize: 15 },
-  termsRow:        { flexDirection: "row", alignItems: "flex-start", gap: 10, marginBottom: 16, padding: 12, backgroundColor: "rgba(249,115,22,0.06)", borderRadius: 12, borderWidth: 1, borderColor: "rgba(249,115,22,0.2)" },
-  checkbox:        { width: 22, height: 22, borderRadius: 6, borderWidth: 2, borderColor: "#f97316", backgroundColor: "transparent", alignItems: "center", justifyContent: "center", marginTop: 1, flexShrink: 0 },
-  checkboxChecked: { backgroundColor: "#f97316" },
+  termsRow:        { flexDirection: "row", alignItems: "flex-start", gap: 10, marginBottom: 16, padding: 12, backgroundColor: "rgba(255,107,0,0.06)", borderRadius: 12, borderWidth: 1, borderColor: "rgba(255,107,0,0.2)" },
+  checkbox:        { width: 22, height: 22, borderRadius: 6, borderWidth: 2, borderColor: "#FF6B00", backgroundColor: "transparent", alignItems: "center", justifyContent: "center", marginTop: 1, flexShrink: 0 },
+  checkboxChecked: { backgroundColor: "#FF6B00" },
   checkmark:       { color: "#fff", fontSize: 14, fontWeight: "900" },
  termsTxt:        { color: "#ccc", fontSize: 13, lineHeight: 20, flex: 1 },
-  termsLink:       { color: "#f97316", fontWeight: "700" },
+  termsLink:       { color: "#FF6B00", fontWeight: "700" },
 });

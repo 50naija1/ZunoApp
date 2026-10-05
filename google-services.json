@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "986128222026",
+    "project_id": "zuno-ng",
+    "storage_bucket": "zuno-ng.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:986128222026:android:42a25f1630daca9430e3b3",
+        "android_client_info": {
+          "package_name": "ng.zuno.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyARnsDNPLRVSYpZ8tJZT2QPrd4ZViaU6Tk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

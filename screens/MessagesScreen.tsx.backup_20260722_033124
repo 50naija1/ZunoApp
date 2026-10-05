@@ -1,0 +1,799 @@
+import { Ionicons } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useRouter } from "expo-router";
+import { useEffect, useRef, useState } from "react";
+import {
+  Animated,
+  Dimensions,
+  Easing,
+  Image,
+  Modal,
+  PanResponder,
+  RefreshControl,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useAuth } from "../services/context";
+import { socketService } from "../services/socketService";
+
+const API = "https://zuno.ng/api";
+const { width: SCREEN_WIDTH } = Dimensions.get("window");
+const DRAWER_WIDTH = Math.round(SCREEN_WIDTH * 0.8); // 75–85% of screen width
+const CHAT_BG_STORAGE_KEY = "zuno_chat_bg_theme";
+
+// ─── Chat background themes ────────────────────────────────────────────────
+const CHAT_BG_THEMES: { key: string; label: string; swatch: string; sheetBg: string; bubbleThemBg: string }[] = [
+  { key: "midnight", label: "Midnight (default)", swatch: "#111111", sheetBg: "#111111", bubbleThemBg: "#1e1e1e" },
+  { key: "charcoal",  label: "Charcoal",           swatch: "#1c1c1e", sheetBg: "#1c1c1e", bubbleThemBg: "#2a2a2c" },
+  { key: "navy",      label: "Navy",               swatch: "#0d1b2a", sheetBg: "#0d1b2a", bubbleThemBg: "#1b2c40" },
+  { key: "forest",    label: "Forest",             swatch: "#0d1f14", sheetBg: "#0d1f14", bubbleThemBg: "#193225" },
+  { key: "plum",      label: "Plum",               swatch: "#1a0e1f", sheetBg: "#1a0e1f", bubbleThemBg: "#2c1a33" },
+  { key: "warmgrey",  label: "Warm Grey",          swatch: "#1f1c1a", sheetBg: "#1f1c1a", bubbleThemBg: "#2e2a26" },
+];
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+type Conversation = {
+  id: number | string;
+  room: string;
+  public_id: string;
+  customer_name: string;
+  customer_photo?: string | null;
+  job_category?: string;
+  job_location?: string;
+  last_message?: string;
+  last_message_time?: string;
+  unread_count?: number;
+  status?: "active" | "completed";
+  online?: boolean;
+};
+
+type FilterKey = "all" | "active" | "unread" | "completed";
+
+// ─── Time formatting ──────────────────────────────────────────────────────────
+function fmtListTime(dateStr?: string) {
+  if (!dateStr) return "";
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  const isToday = d.toDateString() === now.toDateString();
+  if (isToday) {
+    let hours = d.getHours();
+    const minutes = d.getMinutes();
+    const ampm = hours >= 12 ? "PM" : "AM";
+    hours = hours % 12 || 12;
+    return `${hours}:${minutes < 10 ? "0" : ""}${minutes} ${ampm}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString("en-NG", { day: "2-digit", month: "short" });
+}
+
+function fmtMsgTime(dateStr?: string) {
+  if (!dateStr) return "";
+  const d = new Date(dateStr);
+  if (isNaN(d.getTime())) return "";
+  let hours = d.getHours();
+  const minutes = d.getMinutes();
+  const ampm = hours >= 12 ? "PM" : "AM";
+  hours = hours % 12 || 12;
+  return `${hours}:${minutes < 10 ? "0" : ""}${minutes} ${ampm}`;
+}
+
+// ─── Simple in-chat modal (single conversation) ────────────────────────────────
+function ChatDetailModal({ visible, onClose, room, publicId, artisanToken, senderId, senderName, otherName, otherPhoto, onOpened }: {
+  visible: boolean; onClose: () => void; room: string; publicId: string; artisanToken: string; senderId: number; senderName: string; otherName: string; otherPhoto?: string | null;
+  /** Called once when the conversation is opened — use this to clear its unread badge. */
+  onOpened?: (room: string) => void;
+}) {
+  const [messages, setMessages] = useState<any[]>([]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [otherTyping, setOtherTyping] = useState(false);
+  const [showBgPicker, setShowBgPicker] = useState(false);
+  const [bgTheme, setBgTheme] = useState(CHAT_BG_THEMES[0]);
+  const scrollRef = useRef<ScrollView>(null);
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasVisibleRef = useRef(false);
+
+  // Load the saved background theme once on mount
+  useEffect(() => {
+    AsyncStorage.getItem(CHAT_BG_STORAGE_KEY).then(saved => {
+      if (saved) {
+        const found = CHAT_BG_THEMES.find(t => t.key === saved);
+        if (found) setBgTheme(found);
+      }
+    }).catch(() => {});
+  }, []);
+
+  const selectBgTheme = (theme: typeof CHAT_BG_THEMES[number]) => {
+    setBgTheme(theme);
+    AsyncStorage.setItem(CHAT_BG_STORAGE_KEY, theme.key).catch(() => {});
+    setShowBgPicker(false);
+  };
+
+  useEffect(() => {
+    if (!visible || !room) return;
+    fetch(`${API}/artisan/conversations/${publicId}`, {
+      headers: { Authorization: `Bearer ${artisanToken}` },
+    })
+      .then(r => r.json())
+      .then(d => { if (d.success) setMessages(d.messages || []); })
+      .catch(() => {});
+
+    socketService.joinChatRoom(room);
+    const unsub = socketService.onChatMessage((msg: any) => {
+      if (msg.conversation_public_id === publicId) setMessages(prev => [...prev, msg]);
+    });
+
+    // ── Typing indicator ────────────────────────────────────────────────
+    // Requires `emitTyping(room, isTyping)` and `onTyping(callback)` on
+    // socketService — see the note below the component if these aren't
+    // defined yet on your services/socketService.ts.
+    let unsubTyping: (() => void) | undefined;
+    const svc: any = socketService;
+    if (typeof svc.onTyping === "function") {
+      unsubTyping = svc.onTyping((data: any) => {
+        if (data?.room === room && data?.sender_type !== "artisan") {
+          setOtherTyping(!!data.typing);
+        }
+      });
+    }
+
+    return () => {
+      unsub?.();
+      unsubTyping?.();
+    };
+  }, [visible, room]);
+
+  // ── Mark as read once when the conversation is opened ────────────────────
+  useEffect(() => {
+    if (visible && !wasVisibleRef.current && room) {
+      wasVisibleRef.current = true;
+      onOpened?.(room);
+      fetch(`${API}/artisan/conversations/${publicId}/read`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
+      }).catch(() => {});
+    }
+    if (!visible) wasVisibleRef.current = false;
+  }, [visible, room]);
+
+  useEffect(() => {
+    setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
+  }, [messages]);
+
+  const notifyTyping = (isTyping: boolean) => {
+    const svc: any = socketService;
+    if (typeof svc.emitTyping === "function") {
+      svc.emitTyping(room, isTyping);
+    }
+  };
+
+  const handleInputChange = (text: string) => {
+    setInput(text);
+    notifyTyping(true);
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = setTimeout(() => notifyTyping(false), 2000);
+  };
+
+  const send = async () => {
+    if (!input.trim() || sending) return;
+    setSending(true);
+    const text = input.trim();
+    setInput("");
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    notifyTyping(false);
+    // Show it right away instead of waiting on a socket broadcast that may
+    // not reach this device — same pattern the customer app already uses.
+    setMessages(prev => [...prev, {
+      public_id: `temp_${Date.now()}`,
+      sender_type: "artisan",
+      message_body: text,
+      created_at: new Date().toISOString(),
+    }]);
+    try {
+      await fetch(`${API}/artisan/conversations/${publicId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
+        body: JSON.stringify({ message: text }),
+      });
+    } catch {}
+    setSending(false);
+  };
+
+  return (
+    <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+      <View style={cd.overlay}>
+        <View style={[cd.sheet, { backgroundColor: bgTheme.sheetBg }]}>
+          <View style={cd.header}>
+            <View style={cd.headerLeft}>
+              {otherPhoto
+                ? <Image source={{ uri: otherPhoto }} style={cd.headerAvatar} />
+                : <View style={cd.headerAvatarFallback}><Text style={cd.headerAvatarInitial}>{otherName?.[0] || "?"}</Text></View>
+              }
+              <View>
+                <Text style={cd.headerTitle}>{otherName}</Text>
+                {otherTyping && <Text style={cd.typingTxt}>typing…</Text>}
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <TouchableOpacity onPress={() => setShowBgPicker(v => !v)} style={cd.closeBtn}>
+                <Ionicons name="color-palette-outline" size={18} color="#888" />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={onClose} style={cd.closeBtn}>
+                <Ionicons name="close" size={20} color="#888" />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {showBgPicker && (
+            <View style={cd.bgPickerRow}>
+              {CHAT_BG_THEMES.map(theme => (
+                <TouchableOpacity
+                  key={theme.key}
+                  onPress={() => selectBgTheme(theme)}
+                  style={[
+                    cd.bgSwatch,
+                    { backgroundColor: theme.swatch },
+                    bgTheme.key === theme.key && cd.bgSwatchActive,
+                  ]}
+                >
+                  {bgTheme.key === theme.key && <Ionicons name="checkmark" size={14} color="#fff" />}
+                </TouchableOpacity>
+              ))}
+            </View>
+          )}
+
+          <ScrollView
+            ref={scrollRef}
+            style={cd.messagesArea}
+            contentContainerStyle={{ padding: 14 }}
+            onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
+          >
+            {messages.length === 0 && (
+              <Text style={cd.emptyTxt}>No messages yet. Say hello 👋</Text>
+            )}
+            {messages.map((m: any, i: number) => {
+              const isMe = m.sender_type === "artisan";
+              return (
+                <View key={m.id ?? i} style={[cd.bubbleRow, isMe && cd.bubbleRowMe]}>
+                  <View style={[cd.bubble, isMe ? cd.bubbleMe : [cd.bubbleThem, { backgroundColor: bgTheme.bubbleThemBg }]]}>
+                    <Text style={cd.bubbleTxt}>{m.message_body}</Text>
+                    <Text style={cd.bubbleTime}>{fmtMsgTime(m.created_at)}</Text>
+                  </View>
+                </View>
+              );
+            })}
+            {otherTyping && (
+              <View style={[cd.bubbleRow]}>
+                <View style={[cd.bubble, cd.bubbleThem, { backgroundColor: bgTheme.bubbleThemBg }]}>
+                  <Text style={cd.bubbleTxt}>•••</Text>
+                </View>
+              </View>
+            )}
+          </ScrollView>
+          <View style={cd.inputRow}>
+            <TextInput
+              style={cd.input}
+              placeholder="Type a message..."
+              placeholderTextColor="#666"
+              value={input}
+              onChangeText={handleInputChange}
+              multiline
+            />
+            <TouchableOpacity style={cd.sendBtn} onPress={send} disabled={sending || !input.trim()}>
+              <Ionicons name="send" size={18} color="#fff" />
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+// ─── Left-side chat navigation drawer (Facebook-style smooth slide) ───────────
+function ChatNavDrawer({ visible, onClose, activeFilter, onSelectFilter, counts, onPremium }: {
+  visible: boolean;
+  onClose: () => void;
+  activeFilter: FilterKey;
+  onSelectFilter: (f: FilterKey) => void;
+  counts: Record<FilterKey, number>;
+  onPremium: () => void;
+}) {
+  const translateX = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
+  const overlayOpacity = useRef(new Animated.Value(0)).current;
+
+  const open = () => {
+    Animated.parallel([
+      Animated.timing(translateX, {
+        toValue: 0,
+        duration: 260,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(overlayOpacity, {
+        toValue: 1,
+        duration: 260,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  };
+
+  const close = (cb?: () => void) => {
+    Animated.parallel([
+      Animated.timing(translateX, {
+        toValue: -DRAWER_WIDTH,
+        duration: 220,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(overlayOpacity, {
+        toValue: 0,
+        duration: 220,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start(() => cb?.());
+  };
+
+  useEffect(() => {
+    if (visible) open();
+    else { translateX.setValue(-DRAWER_WIDTH); overlayOpacity.setValue(0); }
+  }, [visible]);
+
+  const closeAnimated = () => close(onClose);
+
+  // Swipe-to-dismiss: drag toward the left
+  const panResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) > 8 && gesture.dx < 0,
+      onPanResponderMove: (_, gesture) => {
+        if (gesture.dx < 0) translateX.setValue(gesture.dx);
+      },
+      onPanResponderRelease: (_, gesture) => {
+        if (gesture.dx < -DRAWER_WIDTH * 0.3 || gesture.vx < -0.5) {
+          closeAnimated();
+        } else {
+          Animated.spring(translateX, { toValue: 0, useNativeDriver: true, friction: 8, tension: 65 }).start();
+        }
+      },
+    })
+  ).current;
+
+  const items: { key: FilterKey; icon: string; label: string; color: string }[] = [
+    { key: "all",       icon: "💬", label: "All Messages",          color: "#f97316" },
+    { key: "active",    icon: "🟢", label: "Active Job Chats",      color: "#22c55e" },
+    { key: "unread",    icon: "🔴", label: "Unread Messages",       color: "#ef4444" },
+    { key: "completed", icon: "📁", label: "Completed Conversations", color: "#888" },
+  ];
+
+  return (
+    <Modal visible={visible} transparent animationType="none" statusBarTranslucent onRequestClose={closeAnimated}>
+      <View style={StyleSheet.absoluteFill}>
+        <TouchableOpacity activeOpacity={1} style={StyleSheet.absoluteFill} onPress={closeAnimated}>
+          <Animated.View style={[nd.overlay, { opacity: overlayOpacity }]} />
+        </TouchableOpacity>
+
+        <Animated.View style={[nd.drawer, { transform: [{ translateX }] }]} {...panResponder.panHandlers}>
+          <View style={nd.header}>
+            <Text style={nd.title}>Messages</Text>
+            <TouchableOpacity onPress={closeAnimated} style={nd.closeBtn}>
+              <Ionicons name="close" size={20} color="#fff" />
+            </TouchableOpacity>
+          </View>
+
+          {items.map(item => {
+            const active = activeFilter === item.key;
+            return (
+              <TouchableOpacity
+                key={item.key}
+                style={[nd.item, active && nd.itemActive]}
+                activeOpacity={0.75}
+                onPress={() => { onSelectFilter(item.key); closeAnimated(); }}
+              >
+                <Text style={nd.itemIcon}>{item.icon}</Text>
+                <Text style={[nd.itemLabel, active && nd.itemLabelActive]}>{item.label}</Text>
+                <Text style={[nd.itemCount, active && nd.itemCountActive]}>{counts[item.key] ?? 0}</Text>
+              </TouchableOpacity>
+            );
+          })}
+
+          <View style={nd.divider} />
+          <Text style={nd.sectionLabel}>CHAT FILTERS</Text>
+          {items.map(item => {
+            const active = activeFilter === item.key;
+            return (
+              <TouchableOpacity
+                key={`f_${item.key}`}
+                style={nd.filterRow}
+                activeOpacity={0.75}
+                onPress={() => { onSelectFilter(item.key); closeAnimated(); }}
+              >
+                <Text style={[nd.filterLabel, active && { color: "#f97316", fontWeight: "800" }]}>
+                  {item.key === "all" ? "All" : item.key === "active" ? "Active Jobs" : item.key === "unread" ? "Unread" : "Completed"}
+                </Text>
+                <View style={[nd.radio, active && nd.radioActive]}>
+                  {active && <View style={nd.radioDot} />}
+                </View>
+              </TouchableOpacity>
+            );
+          })}
+
+          <View style={{ flex: 1 }} />
+          <TouchableOpacity style={nd.premiumCard} activeOpacity={0.85} onPress={onPremium}>
+            <View style={nd.premiumIcon}><Ionicons name="diamond" size={18} color="#f97316" /></View>
+            <View style={{ flex: 1 }}>
+              <Text style={nd.premiumTitle}>Go Premium</Text>
+              <Text style={nd.premiumSub}>Unlock more features and get more jobs</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={16} color="#4B5563" />
+          </TouchableOpacity>
+        </Animated.View>
+      </View>
+    </Modal>
+  );
+}
+
+// ─── Conversation row ───────────────────────────────────────────────────────
+function ConversationRow({ item, onPress }: { item: Conversation; onPress: () => void }) {
+  const photoUri = item.customer_photo || null;
+  return (
+    <TouchableOpacity style={cl.row} activeOpacity={0.7} onPress={onPress}>
+      <View style={cl.avatarWrap}>
+        {photoUri
+          ? <Image source={{ uri: photoUri }} style={cl.avatar} />
+          : <View style={[cl.avatar, cl.avatarFallback]}><Text style={cl.avatarInitial}>{(item.customer_name || "?")[0]}</Text></View>
+        }
+        {item.online && <View style={cl.onlineDot} />}
+      </View>
+      <View style={{ flex: 1 }}>
+        <View style={cl.rowTop}>
+          <Text style={cl.name} numberOfLines={1}>{item.customer_name}</Text>
+          <Text style={cl.time}>{fmtListTime(item.last_message_time)}</Text>
+        </View>
+        <Text style={cl.jobLine} numberOfLines={1}>
+          🔧 {item.job_category || "Job"} • {item.job_location || "Lagos"}
+        </Text>
+        <View style={cl.rowBottom}>
+          <Text style={cl.preview} numberOfLines={1}>{item.last_message || "No messages yet"}</Text>
+          {!!item.unread_count && item.unread_count > 0 && (
+            <View style={cl.unreadBadge}>
+              <Text style={cl.unreadBadgeTxt}>{item.unread_count > 99 ? "99+" : item.unread_count}</Text>
+            </View>
+          )}
+        </View>
+      </View>
+    </TouchableOpacity>
+  );
+}
+
+// ─── Main Messages Screen (rendered as a full-screen Modal, NOT a route) ──────
+interface MessagesScreenProps {
+  visible: boolean;
+  onClose: () => void;
+  /** An active-job conversation to merge into the list even before the backend has it (e.g. a just-accepted job). */
+  injectedConversation?: Conversation | null;
+  /** Room to jump straight into when the screen opens (e.g. from "Chat with Client"). */
+  autoOpenRoom?: string | null;
+}
+
+export default function MessagesScreen({ visible, onClose, injectedConversation, autoOpenRoom }: MessagesScreenProps) {
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
+  const { artisanData, artisanToken } = useAuth();
+
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [loading,       setLoading]       = useState(true);
+  const [refreshing,    setRefreshing]    = useState(false);
+  const [search,        setSearch]        = useState("");
+  const [filter,        setFilter]        = useState<FilterKey>("all");
+  const [showDrawer,    setShowDrawer]    = useState(false);
+  const [activeChat,    setActiveChat]    = useState<Conversation | null>(null);
+  const [lastSynced,    setLastSynced]    = useState<Date | null>(null);
+  const [, forceTick]                     = useState(0); // re-render to keep "last synced" text fresh
+
+  const fetchConversations = async () => {
+    try {
+      // TODO: confirm this endpoint with the backend — this screen expects
+      // { success: true, conversations: [{ id, room, customer_name, customer_photo,
+      //   job_category, job_location, last_message, last_message_time,
+      //   unread_count, status: 'active'|'completed', online }] }
+      const res = await fetch(`${API}/artisan/conversations`, {
+        headers: { Authorization: `Bearer ${artisanToken}` },
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.conversations)) {
+        setConversations(data.conversations);
+      }
+      setLastSynced(new Date());
+    } catch {}
+    setLoading(false);
+  };
+
+  // Keep the relative "last synced" label ticking while the screen is open
+  useEffect(() => {
+    if (!visible) return;
+    const t = setInterval(() => forceTick(n => n + 1), 30000);
+    return () => clearInterval(t);
+  }, [visible]);
+
+  const markRoomRead = (room: string) => {
+    setConversations(prev => prev.map(c => c.room === room ? { ...c, unread_count: 0 } : c));
+  };
+
+  const fmtLastSynced = () => {
+    if (!lastSynced) return "";
+    const secs = Math.max(0, Math.floor((Date.now() - lastSynced.getTime()) / 1000));
+    if (secs < 10) return "Synced just now";
+    if (secs < 60) return `Synced ${secs}s ago`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `Synced ${mins}m ago`;
+    return `Synced ${Math.floor(mins / 60)}h ago`;
+  };
+
+  useEffect(() => {
+    if (visible) fetchConversations();
+  }, [visible]);
+
+  // Merge in a conversation that's known locally (e.g. a job just accepted on
+  // the dashboard) even before/if the backend conversations list includes it.
+  useEffect(() => {
+    if (!injectedConversation) return;
+    setConversations(prev => {
+      const exists = prev.some(c => c.room === injectedConversation.room);
+      if (exists) {
+        return prev.map(c => c.room === injectedConversation.room ? { ...c, ...injectedConversation } : c);
+      }
+      return [injectedConversation, ...prev];
+    });
+  }, [injectedConversation]);
+
+  // Jump straight into a specific conversation when opened from elsewhere
+  // (e.g. the "Chat with Client" button on the dashboard).
+  useEffect(() => {
+    if (!visible || !autoOpenRoom) return;
+    const found = conversations.find(c => c.room === autoOpenRoom) || injectedConversation || null;
+    if (found) setActiveChat(found);
+  }, [visible, autoOpenRoom]);
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await fetchConversations();
+    setRefreshing(false);
+  };
+
+  const counts: Record<FilterKey, number> = {
+    all: conversations.length,
+    active: conversations.filter(c => c.status === "active").length,
+    unread: conversations.filter(c => (c.unread_count || 0) > 0).length,
+    completed: conversations.filter(c => c.status === "completed").length,
+  };
+
+  const filtered = conversations
+    .filter(c => {
+      if (filter === "active")    return c.status === "active";
+      if (filter === "unread")    return (c.unread_count || 0) > 0;
+      if (filter === "completed") return c.status === "completed";
+      return true;
+    })
+    .filter(c => {
+      if (!search.trim()) return true;
+      const q = search.trim().toLowerCase();
+      return (
+        c.customer_name?.toLowerCase().includes(q) ||
+        c.job_category?.toLowerCase().includes(q) ||
+        c.job_location?.toLowerCase().includes(q)
+      );
+    });
+
+  const FILTER_TABS: { key: FilterKey; label: string }[] = [
+    { key: "all",       label: "All" },
+    { key: "active",    label: "Active Jobs" },
+    { key: "unread",    label: "Unread" },
+    { key: "completed", label: "Completed" },
+  ];
+
+  return (
+    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+      <View style={ms.root}>
+        <StatusBar barStyle="light-content" backgroundColor="#0a0a0a" />
+
+        <ChatNavDrawer
+          visible={showDrawer}
+          onClose={() => setShowDrawer(false)}
+          activeFilter={filter}
+          onSelectFilter={setFilter}
+          counts={counts}
+          onPremium={() => { setShowDrawer(false); onClose(); router.push("/plans"); }}
+        />
+
+        {activeChat && (
+          <ChatDetailModal
+            visible={!!activeChat}
+            onClose={() => setActiveChat(null)}
+            room={activeChat.room}
+            publicId={activeChat.public_id}
+            artisanToken={artisanToken || ""}
+            senderId={artisanData?.id || 0}
+            senderName={artisanData?.full_name || "Artisan"}
+            otherName={activeChat.customer_name}
+            otherPhoto={activeChat.customer_photo}
+            onOpened={markRoomRead}
+          />
+        )}
+
+        <View style={[ms.header, { paddingTop: insets.top + 10 }]}>
+          <TouchableOpacity style={ms.iconBtn} onPress={() => setShowDrawer(true)} activeOpacity={0.8}>
+            <Ionicons name="menu" size={22} color="#fff" />
+          </TouchableOpacity>
+          <Text style={ms.headerTitle}>Messages</Text>
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            <TouchableOpacity style={ms.iconBtn} activeOpacity={0.8}>
+              <Ionicons name="search" size={20} color="#fff" />
+            </TouchableOpacity>
+            <TouchableOpacity style={ms.iconBtn} onPress={onClose} activeOpacity={0.8}>
+              <Ionicons name="close" size={22} color="#fff" />
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <View style={ms.searchBar}>
+          <Ionicons name="search" size={16} color="#666" />
+          <TextInput
+            style={ms.searchInput}
+            placeholder="Search customers or jobs..."
+            placeholderTextColor="#666"
+            value={search}
+            onChangeText={setSearch}
+          />
+        </View>
+        {!!lastSynced && <Text style={ms.syncedTxt}>{fmtLastSynced()}</Text>}
+
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={ms.tabsRow} contentContainerStyle={{ gap: 8, paddingHorizontal: 16 }}>
+          {FILTER_TABS.map(tab => {
+            const active = filter === tab.key;
+            return (
+              <TouchableOpacity
+                key={tab.key}
+                style={[ms.tab, active && ms.tabActive]}
+                onPress={() => setFilter(tab.key)}
+                activeOpacity={0.8}
+              >
+                <Text style={[ms.tabTxt, active && ms.tabTxtActive]}>{tab.label}</Text>
+                {counts[tab.key] > 0 && tab.key !== "all" && (
+                  <View style={[ms.tabBadge, active && ms.tabBadgeActive]}>
+                    <Text style={ms.tabBadgeTxt}>{counts[tab.key]}</Text>
+                  </View>
+                )}
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+
+        <ScrollView
+          style={{ flex: 1, marginTop: 8 }}
+          contentContainerStyle={{ paddingBottom: 40 }}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#f97316" />}
+        >
+          {loading ? (
+            <View style={ms.emptyBox}>
+              <Text style={ms.emptyTxt}>Loading conversations…</Text>
+            </View>
+          ) : filtered.length === 0 ? (
+            <View style={ms.emptyBox}>
+              <Text style={ms.emptyEmoji}>💬</Text>
+              <Text style={ms.emptyTxt}>
+                {search.trim() ? "No conversations match your search." : "No conversations yet."}
+              </Text>
+            </View>
+          ) : (
+            filtered.map(item => (
+              <ConversationRow key={item.id} item={item} onPress={() => setActiveChat(item)} />
+            ))
+          )}
+        </ScrollView>
+      </View>
+    </Modal>
+  );
+}
+
+// ─── Styles ─────────────────────────────────────────────────────────────────
+const ms = StyleSheet.create({
+  root:           { flex: 1, backgroundColor: "#0a0a0a" },
+  header:         { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 16, paddingBottom: 14 },
+  iconBtn:        { width: 40, height: 40, borderRadius: 10, alignItems: "center", justifyContent: "center" },
+  headerTitle:    { color: "#fff", fontSize: 20, fontWeight: "800" },
+  searchBar:      { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#161616", borderRadius: 12, marginHorizontal: 16, paddingHorizontal: 14, paddingVertical: 12, borderWidth: 1, borderColor: "#222" },
+  searchInput:    { flex: 1, color: "#fff", fontSize: 14 },
+  syncedTxt:      { color: "#444", fontSize: 11, marginHorizontal: 16, marginTop: 6 },
+  tabsRow:        { marginTop: 14, flexGrow: 0 },
+  tab:            { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "#161616", borderRadius: 20, paddingHorizontal: 14, paddingVertical: 8, borderWidth: 1, borderColor: "#222" },
+  tabActive:      { backgroundColor: "#f97316", borderColor: "#f97316" },
+  tabTxt:         { color: "#888", fontSize: 13, fontWeight: "700" },
+  tabTxtActive:   { color: "#fff" },
+  tabBadge:       { backgroundColor: "#ef4444", borderRadius: 10, minWidth: 18, height: 18, alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
+  tabBadgeActive: { backgroundColor: "rgba(255,255,255,0.3)" },
+  tabBadgeTxt:    { color: "#fff", fontSize: 10, fontWeight: "800" },
+  emptyBox:       { alignItems: "center", justifyContent: "center", paddingVertical: 60, gap: 8 },
+  emptyEmoji:     { fontSize: 36 },
+  emptyTxt:       { color: "#666", fontSize: 13 },
+});
+
+const cl = StyleSheet.create({
+  row:            { flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: "#161616" },
+  avatarWrap:     { position: "relative" },
+  avatar:         { width: 50, height: 50, borderRadius: 25 },
+  avatarFallback: { backgroundColor: "#222", alignItems: "center", justifyContent: "center" },
+  avatarInitial:  { color: "#fff", fontWeight: "800", fontSize: 18 },
+  onlineDot:      { position: "absolute", bottom: 0, right: 0, width: 13, height: 13, borderRadius: 7, backgroundColor: "#22c55e", borderWidth: 2, borderColor: "#0a0a0a" },
+  rowTop:         { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  name:           { color: "#fff", fontWeight: "800", fontSize: 15, flex: 1, marginRight: 8 },
+  time:           { color: "#555", fontSize: 12 },
+  jobLine:        { color: "#f97316", fontSize: 12, marginTop: 2 },
+  rowBottom:      { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 },
+  preview:        { color: "#888", fontSize: 13, flex: 1, marginRight: 8 },
+  unreadBadge:    { backgroundColor: "#ef4444", borderRadius: 10, minWidth: 20, height: 20, alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
+  unreadBadgeTxt: { color: "#fff", fontSize: 11, fontWeight: "800" },
+});
+
+const nd = StyleSheet.create({
+  overlay:        { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.55)" },
+  drawer:         { position: "absolute", left: 0, top: 0, bottom: 0, width: DRAWER_WIDTH, backgroundColor: "#0F1117", paddingTop: 56, paddingHorizontal: 18, borderTopRightRadius: 20, borderBottomRightRadius: 20, shadowColor: "#000", shadowOffset: { width: 4, height: 0 }, shadowOpacity: 0.4, shadowRadius: 12, elevation: 16 },
+  header:         { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 18 },
+  title:          { color: "#fff", fontSize: 20, fontWeight: "800" },
+  closeBtn:       { width: 32, height: 32, borderRadius: 8, backgroundColor: "#1C1F29", alignItems: "center", justifyContent: "center" },
+  item:           { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 13, paddingHorizontal: 10, borderRadius: 12, marginBottom: 2 },
+  itemActive:     { backgroundColor: "rgba(249,115,22,0.14)", borderWidth: 1, borderColor: "rgba(249,115,22,0.4)" },
+  itemIcon:       { fontSize: 16 },
+  itemLabel:      { flex: 1, color: "#E5E7EB", fontSize: 15, fontWeight: "600" },
+  itemLabelActive:{ color: "#f97316" },
+  itemCount:      { color: "#666", fontSize: 13, fontWeight: "700" },
+  itemCountActive:{ color: "#f97316" },
+  divider:        { height: 1, backgroundColor: "rgba(255,255,255,0.08)", marginVertical: 16 },
+  sectionLabel:   { color: "#555", fontSize: 11, fontWeight: "800", letterSpacing: 1, marginBottom: 10 },
+  filterRow:      { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 11 },
+  filterLabel:    { color: "#ccc", fontSize: 14 },
+  radio:          { width: 18, height: 18, borderRadius: 9, borderWidth: 2, borderColor: "#333", alignItems: "center", justifyContent: "center" },
+  radioActive:    { borderColor: "#f97316", backgroundColor: "#f97316" },
+  radioDot:       { width: 8, height: 8, borderRadius: 4, backgroundColor: "#fff" },
+  premiumCard:    { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: "#161114", borderRadius: 14, padding: 14, marginBottom: 24, borderWidth: 1, borderColor: "rgba(249,115,22,0.3)" },
+  premiumIcon:    { width: 34, height: 34, borderRadius: 10, backgroundColor: "rgba(249,115,22,0.12)", alignItems: "center", justifyContent: "center" },
+  premiumTitle:   { color: "#fff", fontWeight: "800", fontSize: 14 },
+  premiumSub:     { color: "#666", fontSize: 12, marginTop: 1 },
+});
+
+const cd = StyleSheet.create({
+  overlay:      { flex: 1, backgroundColor: "rgba(0,0,0,0.8)", justifyContent: "flex-end" },
+  sheet:        { backgroundColor: "#111", borderTopLeftRadius: 24, borderTopRightRadius: 24, height: "85%" },
+  header:       { flexDirection: "row", justifyContent: "space-between", alignItems: "center", padding: 18, borderBottomWidth: 1, borderBottomColor: "#222" },
+  headerLeft:   { flexDirection: "row", alignItems: "center", gap: 10 },
+  headerAvatar: { width: 34, height: 34, borderRadius: 17 },
+  headerAvatarFallback: { width: 34, height: 34, borderRadius: 17, backgroundColor: "#333", alignItems: "center", justifyContent: "center" },
+  headerAvatarInitial:  { color: "#fff", fontWeight: "800", fontSize: 14 },
+  headerTitle:  { color: "#fff", fontSize: 17, fontWeight: "900" },
+  typingTxt:    { color: "#22c55e", fontSize: 11, fontWeight: "600", marginTop: 1 },
+  bgPickerRow:  { flexDirection: "row", gap: 10, paddingHorizontal: 18, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: "#222" },
+  bgSwatch:     { width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: "rgba(255,255,255,0.15)" },
+  bgSwatchActive: { borderWidth: 2, borderColor: "#f97316" },
+  closeBtn:     { width: 32, height: 32, borderRadius: 16, backgroundColor: "#1e1e1e", alignItems: "center", justifyContent: "center" },
+  messagesArea: { flex: 1 },
+  emptyTxt:     { color: "#555", fontSize: 14, textAlign: "center", marginTop: 40 },
+  bubbleRow:    { flexDirection: "row", marginBottom: 10 },
+  bubbleRowMe:  { justifyContent: "flex-end" },
+  bubble:       { maxWidth: "78%", borderRadius: 16, paddingHorizontal: 14, paddingVertical: 10 },
+  bubbleMe:     { backgroundColor: "#f97316", borderBottomRightRadius: 4 },
+  bubbleThem:   { backgroundColor: "#1e1e1e", borderBottomLeftRadius: 4 },
+  bubbleTxt:    { color: "#fff", fontSize: 15, lineHeight: 20 },
+  bubbleTime:   { color: "#ffffff", fontSize: 12, fontWeight: "700", textAlign: "right", marginTop: 4 },
+  inputRow:     { flexDirection: "row", alignItems: "flex-end", padding: 12, gap: 10, borderTopWidth: 1, borderTopColor: "#222" },
+  input:        { flex: 1, backgroundColor: "#1a1a1a", borderRadius: 20, paddingHorizontal: 16, paddingVertical: 12, color: "#fff", fontSize: 15, maxHeight: 100 },
+  sendBtn:      { width: 44, height: 44, borderRadius: 22, backgroundColor: "#f97316", alignItems: "center", justifyContent: "center" },
+});

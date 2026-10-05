@@ -1,0 +1,1472 @@
+import { Ionicons } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as FileSystem from "expo-file-system/legacy";
+import * as ImagePicker from "expo-image-picker";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  Animated,
+  Dimensions,
+  Image,
+  RefreshControl,
+  ScrollView,
+  Share,
+  StatusBar,
+  StyleSheet,
+  Switch,
+  Text,
+  TouchableOpacity,
+  View
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import GuestMessagesScreen from "../screens/GuestMessagesScreen";
+import ScheduledJobsScreen from "../screens/scheduled";
+import { setupGuestPushNotifications, setupNotificationListeners } from "../services/notificationService";
+import BrowseScreen from "./browse";
+import PostJobScreen from "./post";
+
+const API = "https://zuno.ng/api";
+const ORIGIN = "https://zuno.ng";
+const SESSION_KEY = "zuno_guest_session";
+const THEME_KEY = "zuno_dashboard_theme";
+const { height: SCREEN_HEIGHT, width: SCREEN_WIDTH } = Dimensions.get("window");
+const DRAWER_WIDTH = Math.min(320, SCREEN_WIDTH * 0.84);
+
+const photoUrl = (p?: string | null) =>
+  !p ? null : p.startsWith("http") ? p : `${ORIGIN}${p}`;
+
+const DARK = {
+  mode: "dark" as const,
+  bg: "#080808",
+  surface: "#111111",
+  surface2: "#181818",
+  border: "#242424",
+  orange: "#f97316",
+  orangeDim: "rgba(249,115,22,0.13)",
+  green: "#22c55e",
+  greenDim: "rgba(34,197,94,0.12)",
+  amber: "#f59e0b",
+  red: "#ef4444",
+  blue: "#60a5fa",
+  text: "#ffffff",
+  grey1: "#cccccc",
+  grey2: "#888888",
+  grey3: "#555555",
+  navBg: "#0d0d0d",
+  overlay: "rgba(0,0,0,0.6)",
+};
+
+const LIGHT = {
+  mode: "light" as const,
+  bg: "#f4f4f6",
+  surface: "#ffffff",
+  surface2: "#edeef0",
+  border: "#e2e2e7",
+  orange: "#f97316",
+  orangeDim: "rgba(249,115,22,0.10)",
+  green: "#15803d",
+  greenDim: "rgba(21,128,61,0.10)",
+  amber: "#b45309",
+  red: "#dc2626",
+  blue: "#2563eb",
+  text: "#111111",
+  grey1: "#333333",
+  grey2: "#6b6b6b",
+  grey3: "#9a9a9a",
+  navBg: "#ffffff",
+  overlay: "rgba(0,0,0,0.45)",
+};
+
+type Theme = typeof DARK;
+type Tab = "home" | "job" | "active" | "profile";
+
+const statusColor = (C: Theme): Record<string, string> => ({
+  pending: C.amber,
+  accepted: C.orange,
+  in_progress: C.orange,
+  completed: C.green,
+  cancelled: C.red,
+});
+
+const STATUS_LABEL: Record<string, string> = {
+  pending: "Pending",
+  accepted: "Accepted",
+  in_progress: "In Progress",
+  completed: "Completed",
+  cancelled: "Cancelled",
+};
+
+const FREQ_LABEL: Record<string, string> = {
+  one_time: "One Time",
+  weekly: "Weekly",
+  biweekly: "Every 2 Weeks",
+  monthly: "Every Month",
+  quarterly: "Every 3 Months",
+  semiannual: "Every 6 Months",
+  yearly: "Yearly",
+  custom: "Custom Schedule",
+};
+
+function formatRelativeDate(dateStr: string) {
+  const target = new Date(dateStr);
+  const today = new Date();
+  const diffDays = Math.round(
+    (target.setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000
+  );
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Tomorrow";
+  return target.toLocaleDateString("en-NG", { weekday: "short", day: "numeric", month: "short" });
+}
+
+export default function DashboardScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const params = useLocalSearchParams<{ tab?: string }>();
+
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState<string>("there");
+  const [profilePhoto, setProfilePhoto] = useState<string | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [tab, setTab] = useState<Tab>("home");
+  const [showMessages, setShowMessages] = useState(false);
+
+  const [isDark, setIsDark] = useState(true);
+  const C = useMemo(() => (isDark ? DARK : LIGHT), [isDark]);
+  const styles = useMemo(() => buildStyles(C), [C]);
+
+  // ─── Go home helper (replaces all onClose() calls) ────────────────────────
+  const goHome = useCallback(() => {
+    router.replace("/");
+  }, [router]);
+
+  // ─── Ask Zuno passes back ?tab=job via router.replace after posting a job.
+  // Consume it once so the dashboard lands on the right tab.
+  useEffect(() => {
+    if (params.tab === "job" || params.tab === "home" || params.tab === "active" || params.tab === "profile") {
+      setTab(params.tab as Tab);
+    }
+  }, [params.tab]);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(THEME_KEY);
+        if (stored === "light") setIsDark(false);
+        if (stored === "dark") setIsDark(true);
+      } catch {}
+    })();
+  }, []);
+
+  const toggleTheme = useCallback(async () => {
+    setIsDark(prev => {
+      const next = !prev;
+      AsyncStorage.setItem(THEME_KEY, next ? "dark" : "light").catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerAnim = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
+
+  useEffect(() => {
+    Animated.timing(drawerAnim, {
+      toValue: drawerOpen ? 0 : -DRAWER_WIDTH,
+      duration: 260,
+      useNativeDriver: true,
+    }).start();
+  }, [drawerOpen]);
+
+  const openDrawer = () => setDrawerOpen(true);
+  const closeDrawer = () => setDrawerOpen(false);
+
+  const comingSoon = (label: string) => {
+    closeDrawer();
+    Alert.alert(label, "This is coming soon.");
+  };
+
+  const [showPostJob, setShowPostJob] = useState(false);
+  const [hasOpenedPostJob, setHasOpenedPostJob] = useState(false);
+  const [navHeight, setNavHeight] = useState(80);
+  const postJobSlide = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+
+  useEffect(() => {
+    Animated.timing(postJobSlide, {
+      toValue: showPostJob ? 0 : SCREEN_HEIGHT,
+      duration: 280,
+      useNativeDriver: true,
+    }).start();
+  }, [showPostJob]);
+
+  const closePostJob = () => setShowPostJob(false);
+
+  // ─── Scheduled Jobs overlay ─────────────────────────────────────────────
+  const [showScheduled, setShowScheduled] = useState(false);
+  const [hasOpenedScheduled, setHasOpenedScheduled] = useState(false);
+  const [scheduledJobs, setScheduledJobs] = useState<any[]>([]);
+  const [loadingScheduled, setLoadingScheduled] = useState(false);
+  const scheduledSlide = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+
+  useEffect(() => {
+    Animated.timing(scheduledSlide, {
+      toValue: showScheduled ? 0 : SCREEN_HEIGHT,
+      duration: 280,
+      useNativeDriver: true,
+    }).start();
+  }, [showScheduled]);
+
+  const openScheduled = useCallback(() => {
+    closeDrawer();
+    setShowPostJob(false);
+    setShowBrowse(false);
+    setHasOpenedScheduled(true);
+    setShowScheduled(true);
+  }, []);
+  const closeScheduled = () => setShowScheduled(false);
+
+  const goTab = (t: Tab) => {
+    closeDrawer();
+    setShowPostJob(false);
+    setShowBrowse(false);
+    setShowScheduled(false);
+    setTab(t);
+  };
+   const openChat = () => {
+    closeDrawer();
+    setShowPostJob(false);
+    setShowBrowse(false);
+    setShowScheduled(false);
+    setShowMessages(true);
+  };
+   const [postJobCategory, setPostJobCategory] = useState<string | null>(null);
+   const openPostJob = useCallback((category?: string) => {
+    closeDrawer();
+    setShowBrowse(false);
+    setShowScheduled(false);
+    setPostJobCategory(category ?? null);
+    setHasOpenedPostJob(true);
+    setShowPostJob(true);
+  }, []);
+
+  // ─── Ask Zuno — real full-screen route now (was a Modal overlay) ─────────
+  // Navigating away (rather than toggling local state) is also what fixes
+  // the Android keyboard bug: a <Modal> renders in its own native window on
+  // Android and doesn't reliably resize with the keyboard. A real route does.
+  const openZunoAI = useCallback(() => {
+    closeDrawer();
+    router.push("/ask-zuno");
+  }, [router]);
+
+  const [showBrowse, setShowBrowse] = useState(false);
+  const [hasOpenedBrowse, setHasOpenedBrowse] = useState(false);
+  const browseSlide = useRef(new Animated.Value(SCREEN_HEIGHT)).current;
+
+  useEffect(() => {
+    Animated.timing(browseSlide, {
+      toValue: showBrowse ? 0 : SCREEN_HEIGHT,
+      duration: 280,
+      useNativeDriver: true,
+    }).start();
+  }, [showBrowse]);
+
+   const openBrowse = useCallback(() => {
+    closeDrawer();
+    setShowPostJob(false);
+    setShowScheduled(false);
+    setHasOpenedBrowse(true);
+    setShowBrowse(true);
+  }, []);
+  const closeBrowse = () => setShowBrowse(false);
+  const toggleBrowse = () => (showBrowse ? closeBrowse() : openBrowse());
+
+ 
+  const [jobs, setJobs] = useState<any[]>([]);
+  const [savedArtisans, setSavedArtisans] = useState<any[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notificationCount, setNotificationCount] = useState(0);
+  const [onlineArtisans, setOnlineArtisans] = useState<any[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState(false);
+  const [loadingSaved, setLoadingSaved] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const fetchOnlineArtisans = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/artisan/list?limit=50`);
+      const data = await res.json();
+      const all = Array.isArray(data.artisans) ? data.artisans : [];
+      setOnlineArtisans(all.filter((a: any) => a.is_available === 1));
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    fetchOnlineArtisans();
+    const iv = setInterval(fetchOnlineArtisans, 45000);
+    return () => clearInterval(iv);
+  }, [fetchOnlineArtisans]);
+
+  // ─── Session check — redirect to home if invalid ──────────────────────────
+  useEffect(() => {
+    (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(SESSION_KEY);
+        if (!stored) {
+          setCheckingSession(false);
+          router.replace("/");
+          return;
+        }
+        const parsed = JSON.parse(stored);
+        const token = parsed.token;
+        setSessionToken(token);
+        if (parsed.display_name) setDisplayName(parsed.display_name);
+        if (parsed.profile_photo) setProfilePhoto(parsed.profile_photo);
+        setCheckingSession(false);
+        try {
+          const res = await fetch(`${API}/guest/session`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const data = await res.json();
+          if (data && data.authenticated === false) {
+            await AsyncStorage.removeItem(SESSION_KEY);
+            router.replace("/");
+            return;
+          }
+          if (data && data.display_name) setDisplayName(data.display_name);
+          if (data && data.profile_photo) setProfilePhoto(data.profile_photo);
+        } catch {}
+     } catch {
+        setCheckingSession(false);
+        router.replace("/");
+      }
+    })();
+  }, []);
+
+    // ─── Push notifications — register token + listen once session is ready ──
+  useEffect(() => {
+    if (!sessionToken) return;
+    setupGuestPushNotifications(sessionToken).catch(() => {});
+    const removeListeners = setupNotificationListeners(
+      (_jobId: string) => { setTab("job"); fetchJobs(sessionToken); },
+      (_conversationPublicId: string) => { setShowMessages(true); },
+      (_scheduleId: string) => { openScheduled(); }
+    );
+    return removeListeners;
+  }, [sessionToken]);
+
+  const fetchJobs = useCallback(async (token: string) => {
+    setLoadingJobs(true);
+    try {
+      const res = await fetch(`${API}/guest/jobs`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data.success) setJobs(data.jobs || []);
+    } catch {}
+    setLoadingJobs(false);
+  }, []);
+
+  const fetchSavedArtisans = useCallback(async (token: string) => {
+    setLoadingSaved(true);
+    try {
+      const res = await fetch(`${API}/guest/saved-artisans`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data.success) setSavedArtisans(data.saved_artisans || []);
+    } catch {}
+    setLoadingSaved(false);
+  }, []);
+
+  const fetchUnreadCount = useCallback(async (token: string) => {
+    try {
+      const res = await fetch(`${API}/guest/unread-count`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data.success) setUnreadCount(data.unread_count || 0);
+    } catch {}
+  }, []);
+
+  const fetchScheduledJobs = useCallback(async (token: string) => {
+    setLoadingScheduled(true);
+    try {
+      const res = await fetch(`${API}/guest/scheduled-jobs`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data.success) setScheduledJobs(data.scheduled_jobs || []);
+    } catch {}
+    setLoadingScheduled(false);
+  }, []);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    fetchJobs(sessionToken);
+    fetchSavedArtisans(sessionToken);
+    fetchUnreadCount(sessionToken);
+    fetchScheduledJobs(sessionToken);
+  }, [sessionToken]);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    const iv = setInterval(() => fetchUnreadCount(sessionToken), 15000);
+    return () => clearInterval(iv);
+  }, [sessionToken]);
+
+  // ─── Refetch when this tab regains focus (e.g. returning from Ask Zuno
+  // after posting a job) — Tabs keeps DashboardScreen mounted, so a plain
+  // useEffect-on-mount wouldn't fire again; useFocusEffect does. ──────────
+  useFocusEffect(
+    useCallback(() => {
+      if (!sessionToken) return;
+      fetchJobs(sessionToken);
+      fetchScheduledJobs(sessionToken);
+      fetchUnreadCount(sessionToken);
+    }, [sessionToken])
+  );
+
+  const onRefresh = async () => {
+    if (!sessionToken) return;
+    setRefreshing(true);
+    await Promise.all([
+      fetchJobs(sessionToken),
+      fetchSavedArtisans(sessionToken),
+      fetchUnreadCount(sessionToken),
+      fetchOnlineArtisans(),
+      fetchScheduledJobs(sessionToken),
+    ]);
+    setRefreshing(false);
+  };
+
+  const unsaveArtisan = async (artisanId: number) => {
+    if (!sessionToken) return;
+    setSavedArtisans(prev => prev.filter(a => a.artisan_id !== artisanId));
+    try {
+      await fetch(`${API}/guest/saved-artisans/${artisanId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+    } catch {}
+  };
+
+  const updateCachedSession = async (patch: Record<string, any>) => {
+    try {
+      const stored = await AsyncStorage.getItem(SESSION_KEY);
+      const parsed = stored ? JSON.parse(stored) : {};
+      await AsyncStorage.setItem(SESSION_KEY, JSON.stringify({ ...parsed, ...patch }));
+    } catch {}
+  };
+
+  const pickProfilePhoto = async () => {
+    if (!sessionToken) return;
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      Alert.alert("Permission needed", "Please allow photo access to update your profile picture.");
+      return;
+    }
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      allowsEditing: true,
+      aspect: [1, 1],
+      quality: 0.7,
+    });
+    if (result.canceled || !result.assets?.[0]) return;
+
+    const asset = result.assets[0];
+    const ext = asset.uri.split(".").pop()?.toLowerCase() ?? "jpg";
+    const mimeType = ext === "png" ? "image/png" : "image/jpeg";
+
+    setUploadingPhoto(true);
+    try {
+      const uploadRes = await FileSystem.uploadAsync(
+        `${API}/guest/profile-photo`,
+        asset.uri,
+        {
+          httpMethod: "POST",
+          uploadType: 1,
+          fieldName: "photo",
+          mimeType,
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        }
+      );
+      let data: any = {};
+      try {
+        data = JSON.parse(uploadRes.body);
+      } catch {
+        console.error(
+          "[pickProfilePhoto] non-JSON response",
+          "status:", uploadRes.status,
+          "url:", `${API}/guest/profile-photo`,
+          "body:", uploadRes.body?.slice(0, 500)
+        );
+        Alert.alert(
+          "Upload failed",
+          uploadRes.status === 404
+            ? "This feature isn't available on the server right now (404). Please try again later."
+            : `Server error (${uploadRes.status}). Try a smaller image.`
+        );
+        setUploadingPhoto(false);
+        return;
+      }
+
+      if (data.success && data.photo_url) {
+        setProfilePhoto(data.photo_url);
+        await updateCachedSession({ profile_photo: data.photo_url });
+      } else {
+        Alert.alert("Upload failed", data.message || "Could not upload photo. Please try again.");
+      }
+    } catch {
+      Alert.alert("Upload failed", "Check your connection and try again.");
+    }
+    setUploadingPhoto(false);
+  };
+
+  const inviteFriends = async () => {
+    try {
+      await Share.share({
+        message:
+          "Need a plumber, electrician, or AC technician fast? I use Zuno to find verified artisans near me in Lagos. Get the app: https://zuno.ng/download",
+      });
+    } catch {}
+  };
+
+   const logout = async () => {
+    closeDrawer();
+    await AsyncStorage.removeItem(SESSION_KEY);
+    await new Promise(r => setTimeout(r, 150));
+    router.replace("/");
+  };
+
+  const activeJob = jobs.find(j =>
+    j.status === "pending" || j.status === "accepted" || j.status === "in_progress"
+  );
+  const firstName = displayName.split(" ")[0];
+
+ const nextScheduled = useMemo(() => {
+  const isPastDate = (dateStr: string) => {
+    const d = new Date(dateStr);
+    d.setHours(23, 59, 59, 999);
+    return d.getTime() < Date.now();
+  };
+  const upcoming = scheduledJobs
+    .filter((j: any) =>
+      ["upcoming", "today", "active"].includes(j.status) &&
+      j.next_date &&
+      !isPastDate(j.next_date)
+    )
+    .sort(
+      (a: any, b: any) =>
+        new Date(a.next_date).getTime() - new Date(b.next_date).getTime()
+    );
+  return upcoming[0] || null;
+}, [scheduledJobs]);
+
+  // ─── Loading state — no Modal, just full-screen view ─────────────────────
+  if (checkingSession) {
+    return (
+      <View style={{ flex: 1, backgroundColor: DARK.bg, alignItems: "center", justifyContent: "center" }}>
+        <StatusBar barStyle="light-content" backgroundColor={DARK.bg} />
+        <Text style={{ color: DARK.orange, fontSize: 32, fontWeight: "900", marginBottom: 20 }}>Zuno</Text>
+        <ActivityIndicator color={DARK.orange} size="large" />
+      </View>
+    );
+  }
+
+  // ─── Main screen — no <Modal> wrapper ────────────────────────────────────
+  return (
+    <View style={styles.s.root}>
+      <StatusBar barStyle={isDark ? "light-content" : "dark-content"} backgroundColor={C.bg} />
+
+      {sessionToken && (
+        <GuestMessagesScreen visible={showMessages} onClose={() => setShowMessages(false)} />
+      )}
+
+      <View style={[styles.s.header, { paddingTop: insets.top + 8 }]}>
+        <View style={styles.s.headerTopRow}>
+          <TouchableOpacity
+            style={styles.s.hamburgerBtn}
+            onPress={openDrawer}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons name="menu" size={24} color={C.text} />
+          </TouchableOpacity>
+          <Text style={styles.s.logo}>Zuno</Text>
+          <View style={{ flex: 1 }} />
+          <TouchableOpacity
+            style={styles.s.bellBtn}
+            onPress={() => comingSoon("Notifications")}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons name="notifications-outline" size={22} color={C.text} />
+            {notificationCount > 0 && (
+              <View style={styles.s.bellBadge}>
+                <Text style={styles.s.bellBadgeTxt}>
+                  {notificationCount > 9 ? "9+" : notificationCount}
+                </Text>
+              </View>
+            )}
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => goTab("profile")} style={styles.s.headerAvatar}>
+            {profilePhoto ? (
+              <Image source={{ uri: photoUrl(profilePhoto) ?? undefined }} style={styles.s.headerAvatarImg} />
+            ) : (
+              <Ionicons name="person" size={18} color={C.text} />
+            )}
+          </TouchableOpacity>
+        </View>
+
+       <Text style={styles.s.greeting}>Good {timeOfDay()}, <Text style={styles.s.brand}>{firstName} 👋</Text></Text>
+      </View>
+
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ paddingBottom: 110 }}
+        scrollEventThrottle={16}
+        directionalLockEnabled
+        removeClippedSubviews
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={C.orange} />
+        }
+      >
+        {tab === "home" && (
+          <HomeTab
+            C={C}
+            styles={styles}
+            unreadCount={unreadCount}
+            savedCount={savedArtisans.length}
+            onlineArtisans={onlineArtisans}
+            activeJobs={jobs.filter(j =>
+              ["pending", "accepted", "in_progress"].includes(j.status)
+            )}
+            nextScheduled={nextScheduled}
+            onOpenChat={openChat}
+            onOpenJobs={() => goTab("job")}
+            onOpenSaved={() => goTab("profile")}
+            onOpenPostJob={() => openPostJob()}
+            onOpenSupport={() => comingSoon("Support")}
+            onOpenBrowse={openBrowse}
+            onOpenScheduled={openScheduled}
+            onOpenZunoAI={openZunoAI}
+          />
+        )}
+        {tab === "job" && <JobTab C={C} styles={styles} jobs={jobs} loading={loadingJobs} />}
+        {tab === "active" && (
+          <ActiveTab C={C} styles={styles} job={activeJob} onOpenChat={openChat} />
+        )}
+        {tab === "profile" && (
+          <ProfileTab
+            C={C}
+            styles={styles}
+            displayName={displayName}
+            profilePhoto={profilePhoto}
+            uploadingPhoto={uploadingPhoto}
+            onPickPhoto={pickProfilePhoto}
+            savedArtisans={savedArtisans}
+            loadingSaved={loadingSaved}
+            onUnsave={unsaveArtisan}
+            onLogout={logout}
+            onInvite={inviteFriends}
+            onMenuItem={comingSoon}
+          />
+        )}
+      </ScrollView>
+
+      {/* ─── Post Job overlay ──────────────────────────────────────────────── */}
+      <Animated.View
+        pointerEvents={showPostJob ? "auto" : "none"}
+        style={[styles.ov.overlay, { bottom: navHeight, transform: [{ translateY: postJobSlide }] }]}
+      >
+        {hasOpenedPostJob && (
+          <PostJobScreen onClose={closePostJob} initialCategory={postJobCategory ?? undefined} />
+        )}
+      </Animated.View>
+
+      {/* ─── Browse overlay ────────────────────────────────────────────────── */}
+      <Animated.View
+        pointerEvents={showBrowse ? "auto" : "none"}
+        style={[styles.ov.overlay, { bottom: navHeight, transform: [{ translateY: browseSlide }] }]}
+      >
+        <TouchableOpacity
+          style={[styles.s.browseCloseBtn, { top: insets.top + 10 }]}
+          onPress={closeBrowse}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+        >
+          <Ionicons name="close" size={20} color="#ffffff" />
+        </TouchableOpacity>
+               {hasOpenedBrowse && <BrowseScreen />}
+      </Animated.View>
+
+     
+      {/* ─── Scheduled Jobs overlay ─────────────────────────────────────────── */}
+      <Animated.View
+        pointerEvents={showScheduled ? "auto" : "none"}
+        style={[styles.ov.overlay, { bottom: navHeight, transform: [{ translateY: scheduledSlide }] }]}
+      >
+        {hasOpenedScheduled && (
+          <ScheduledJobsScreen
+            onClose={closeScheduled}
+            onScheduleNew={() => {
+              setShowScheduled(false);
+              openPostJob();
+            }}
+          />
+        )}
+      </Animated.View>
+
+      {/* ─── Custom bottom nav ─────────────────────────────────────────────── */}
+      <View
+        style={[styles.nav.wrap, { paddingBottom: Math.max(insets.bottom, 14) }]}
+        onLayout={e => setNavHeight(e.nativeEvent.layout.height)}
+      >
+        <NavItem
+          C={C} styles={styles} icon="home" label="Home"
+          active={tab === "home" && !showPostJob && !showBrowse && !showScheduled}
+          onPress={() => goTab("home")}
+        />
+          <NavItem
+          C={C} styles={styles}
+          icon="sparkles"
+          label="Status"
+          active={false}
+          onPress={() => router.push("/status")}
+        />
+        <TouchableOpacity style={styles.nav.centerBtn} activeOpacity={0.85} onPress={openChat}>
+          <Ionicons name="chatbubble-ellipses" size={26} color="#ffffff" />
+          {unreadCount > 0 && (
+            <View style={styles.nav.centerBadge}>
+              <Text style={styles.nav.centerBadgeTxt}>
+                {unreadCount > 9 ? "9+" : unreadCount}
+              </Text>
+            </View>
+          )}
+        </TouchableOpacity>
+        <NavItem
+          C={C} styles={styles} icon="pulse" label="Active"
+          active={tab === "active" && !showPostJob && !showBrowse && !showScheduled}
+          onPress={() => goTab("active")}
+        />
+        <NavItem
+          C={C} styles={styles} icon="person" label="Profile"
+          active={tab === "profile" && !showPostJob && !showBrowse && !showScheduled}
+          onPress={() => goTab("profile")}
+        />
+      </View>
+
+      {/* ─── Drawer backdrop ───────────────────────────────────────────────── */}
+      {drawerOpen && (
+        <TouchableOpacity
+          style={[styles.drawer.backdrop, { backgroundColor: C.overlay }]}
+          activeOpacity={1}
+          onPress={closeDrawer}
+        />
+      )}
+
+      {/* ─── Side drawer ───────────────────────────────────────────────────── */}
+      <Animated.View
+        pointerEvents={drawerOpen ? "auto" : "none"}
+        style={[
+          styles.drawer.panel,
+          { paddingTop: insets.top + 20, transform: [{ translateX: drawerAnim }] },
+        ]}
+      >
+        <SideDrawer
+          C={C}
+          styles={styles}
+          isDark={isDark}
+          onToggleTheme={toggleTheme}
+          activeTab={tab}
+          showPostJob={showPostJob}
+          showScheduled={showScheduled}
+          unreadCount={unreadCount}
+          notificationCount={notificationCount}
+          displayName={displayName}
+          profilePhoto={profilePhoto}
+          onClose={closeDrawer}
+          onHome={() => goTab("home")}
+          onChats={openChat}
+          onPostJob={() => openPostJob()}
+          onMyJobs={() => goTab("job")}
+          onScheduled={openScheduled}
+          onSavedArtisans={() => goTab("profile")}
+          onProfile={() => goTab("profile")}
+          onInvite={inviteFriends}
+          onComingSoon={comingSoon}
+        />
+      </Animated.View>
+    </View>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function timeOfDay() {
+  const h = new Date().getHours();
+  if (h < 12) return "morning";
+  if (h < 17) return "afternoon";
+  return "evening";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ─── Sub-components ───────────────────────────────────────────────────────────
+
+function SideDrawer({
+  C, styles, isDark, onToggleTheme, activeTab, showPostJob, showScheduled, unreadCount,
+  notificationCount, displayName, profilePhoto, onClose, onHome, onChats,
+  onPostJob, onMyJobs, onScheduled, onSavedArtisans, onProfile, onInvite, onComingSoon,
+}: any) {
+  const items = [
+    { key: "home",      icon: "home-outline",               label: "Home",           badge: 0,                 onPress: onHome,                              active: activeTab === "home" && !showPostJob && !showScheduled },
+    { key: "chats",     icon: "chatbubble-ellipses-outline", label: "Chats",          badge: unreadCount,       onPress: onChats,                             active: false },
+    { key: "post",      icon: "add-circle-outline",          label: "Post a Job",     badge: 0,                 onPress: onPostJob,                           active: showPostJob },
+    { key: "jobs",      icon: "briefcase-outline",           label: "My Jobs",        badge: 0,                 onPress: onMyJobs,                            active: activeTab === "job" },
+    { key: "scheduled", icon: "calendar-outline",            label: "Scheduled Jobs", badge: 0,                 onPress: onScheduled,                         active: showScheduled },
+    { key: "saved",     icon: "star-outline",                label: "Saved Artisans", badge: 0,                 onPress: onSavedArtisans,                     active: false },
+    { key: "payments",  icon: "card-outline",                label: "Payments",       badge: 0,                 onPress: () => onComingSoon("Payments"),       active: false },
+    { key: "notifs",    icon: "notifications-outline",       label: "Notifications",  badge: notificationCount, onPress: () => onComingSoon("Notifications"), active: false },
+    { key: "invite",    icon: "gift-outline",                label: "Invite & Earn",  badge: 0,                 onPress: onInvite,                            active: false },
+    { key: "help",      icon: "help-circle-outline",         label: "Help & Support", badge: 0,                 onPress: () => onComingSoon("Help & Support"), active: false },
+    { key: "settings",  icon: "settings-outline",            label: "Settings",       badge: 0,                 onPress: () => onComingSoon("Settings"),       active: false },
+  ];
+
+  return (
+    <View style={{ flex: 1 }}>
+      <TouchableOpacity
+        style={styles.drawer.closeBtn}
+        onPress={onClose}
+        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+      >
+        <Ionicons name="close" size={22} color={C.text} />
+      </TouchableOpacity>
+      <Text style={styles.drawer.logo}>Zuno</Text>
+      <Text style={styles.drawer.tagline}>Pay Less. Get More.</Text>
+      <ScrollView style={{ flex: 1, marginTop: 20 }} showsVerticalScrollIndicator={false}>
+        {items.map(item => (
+          <TouchableOpacity
+            key={item.key}
+            style={[styles.drawer.item, item.active && styles.drawer.itemActive]}
+            activeOpacity={0.75}
+            onPress={item.onPress}
+          >
+            <Ionicons name={item.icon as any} size={20} color={item.active ? C.orange : C.text} />
+            <Text style={[styles.drawer.itemTxt, item.active && { color: C.orange }]}>
+              {item.label}
+            </Text>
+            {item.badge > 0 && (
+              <View style={styles.drawer.itemBadge}>
+                <Text style={styles.drawer.itemBadgeTxt}>
+                  {item.badge > 9 ? "9+" : item.badge}
+                </Text>
+              </View>
+            )}
+          </TouchableOpacity>
+        ))}
+        <View style={styles.drawer.divider} />
+        <TouchableOpacity style={styles.drawer.profileRow} activeOpacity={0.8} onPress={onProfile}>
+          {profilePhoto ? (
+            <Image
+              source={{ uri: photoUrl(profilePhoto) ?? undefined }}
+              style={styles.drawer.profileAvatarImg}
+            />
+          ) : (
+            <View style={styles.drawer.profileAvatar}>
+              <Ionicons name="person" size={20} color="#ffffff" />
+            </View>
+          )}
+          <View style={{ flex: 1 }}>
+            <Text style={styles.drawer.profileName}>{displayName}</Text>
+            <Text style={styles.drawer.profileRole}>Customer</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={C.grey3} />
+        </TouchableOpacity>
+        <View style={styles.drawer.divider} />
+        <View style={styles.drawer.darkModeRow}>
+          <Ionicons name="moon-outline" size={19} color={C.text} />
+          <Text style={styles.drawer.darkModeTxt}>Dark Mode</Text>
+          <View style={{ flex: 1 }} />
+          <Switch
+            value={isDark}
+            onValueChange={onToggleTheme}
+            trackColor={{ false: C.border, true: C.orange }}
+            thumbColor="#ffffff"
+          />
+        </View>
+        <View style={styles.drawer.trustBox}>
+          <View style={styles.drawer.trustIconWrap}>
+            <Ionicons name="shield-checkmark" size={16} color={C.green} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.drawer.trustTitle}>Safe. Secure. Trusted.</Text>
+            <Text style={styles.drawer.trustSub}>
+              Your safety is our priority. We verify all artisans and protect your payments.
+            </Text>
+          </View>
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+const NavItem = memo(function NavItem({ C, styles, icon, label, active, onPress }: any) {
+  return (
+    <TouchableOpacity style={styles.nav.item} activeOpacity={0.7} onPress={onPress}>
+      <Ionicons name={icon} size={22} color={active ? C.orange : C.grey2} />
+      <Text style={[styles.nav.itemTxt, active && { color: C.orange }]}>{label}</Text>
+    </TouchableOpacity>
+  );
+});
+
+function HomeTab({
+  C, styles, unreadCount, savedCount, onlineArtisans, activeJobs, nextScheduled,
+  onOpenChat, onOpenJobs, onOpenSaved, onOpenPostJob, onOpenSupport, onOpenBrowse, onOpenScheduled, onOpenZunoAI,
+}: any) {
+  return (
+    <View>
+      <View style={styles.home.hero}>
+        <Text style={styles.home.heroKicker}>Need something fixed?</Text>
+        <Text style={styles.home.heroTitle}>
+          Post a job and get skilled{"\n"}professionals near you.
+        </Text>
+        <TouchableOpacity style={styles.home.heroBtn} activeOpacity={0.85} onPress={onOpenPostJob}>
+          <Ionicons name="add-circle" size={20} color="#ffffff" />
+          <Text style={styles.home.heroBtnTxt}>  POST A JOB NOW</Text>
+        </TouchableOpacity>
+        <View style={styles.home.heroTrust}>
+          <Ionicons name="shield-checkmark" size={13} color={C.green} />
+          <Text style={styles.home.heroTrustTxt}>
+            {"  "}Verified artisans. Quality service. Fast response.
+          </Text>
+        </View>
+      </View>
+
+      {nextScheduled && (
+        <View>
+          <View style={styles.home.sectionRow}>
+            <Text style={styles.home.sectionRowTitle}>Upcoming Service</Text>
+            <TouchableOpacity onPress={onOpenScheduled} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <Text style={styles.home.viewAllTxt}>View all</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={{ paddingHorizontal: 16, marginBottom: 8 }}>
+            <UpcomingServiceRow C={C} styles={styles} job={nextScheduled} onPress={onOpenScheduled} />
+          </View>
+        </View>
+      )}
+
+      <Text style={styles.home.sectionTitle}>Quick Access</Text>
+      <View style={styles.home.quickGrid}>
+        <QuickCard C={C} styles={styles} icon="sparkles" label="Ask Zuno"
+          sub="Tell Zuno what you need" onPress={onOpenZunoAI} />
+        <QuickCard C={C} styles={styles} icon="chatbubble-ellipses" label="Chats"
+          sub="Continue conversations" badge={unreadCount} onPress={onOpenChat} />
+        <QuickCard C={C} styles={styles} icon="briefcase" label="My Jobs"
+          sub="Track your jobs" onPress={onOpenJobs} />
+        <QuickCard C={C} styles={styles} icon="calendar" label="Scheduled Jobs"
+          sub="Plan & manage recurring services" onPress={onOpenScheduled} />
+        <QuickCard C={C} styles={styles} icon="star" label="Saved Artisans"
+          sub="Your favorite pros" badge={savedCount} onPress={onOpenSaved} />
+                <QuickCard C={C} styles={styles} icon="headset" label="Support"
+          sub="We're here to help" onPress={onOpenSupport} />
+        <QuickCard C={C} styles={styles} icon="compass" label="Browse artisans"
+          sub="See all artisans near you" onPress={onOpenBrowse} />
+      </View>
+      {onlineArtisans.length > 0 && (
+        <NeedHelpCard C={C} styles={styles} artisans={onlineArtisans} onPress={onOpenBrowse} />
+      )}
+      {activeJobs.length > 0 && (
+        <View>
+          <View style={styles.home.sectionRow}>
+            <Text style={styles.home.sectionRowTitle}>Your Active Jobs</Text>
+            <TouchableOpacity onPress={onOpenJobs} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <Text style={styles.home.viewAllTxt}>View all</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={{ paddingHorizontal: 16 }}>
+            {activeJobs.slice(0, 2).map((j: any) => (
+              <HomeActiveJobRow key={j.id} C={C} styles={styles} job={j} onPress={onOpenJobs} />
+            ))}
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+// Per-category accent colors/icons for the compact Upcoming Service row —
+// mirrors the mockup's colored icon squares (e.g. blue for AC) instead of
+// the old plain-green tall card.
+const SCHEDULE_CATEGORY_COLOR: Record<string, string> = {
+  "AC Technician": "#60a5fa",
+  "Washing Machine Repair": "#a78bfa",
+  "Generator Repair": "#f59e0b",
+  "Solar Panel Cleaning": "#fbbf24",
+  "Water Tank Cleaning": "#38bdf8",
+  "Pest Control": "#22c55e",
+  "CCTV / Security": "#f472b6",
+  "Painter": "#fb923c",
+};
+const SCHEDULE_CATEGORY_ICON: Record<string, string> = {
+  "AC Technician": "snow",
+  "Washing Machine Repair": "water",
+  "Generator Repair": "flash",
+  "Solar Panel Cleaning": "sunny",
+  "Water Tank Cleaning": "water",
+  "Pest Control": "bug",
+  "CCTV / Security": "videocam",
+  "Painter": "color-palette",
+};
+
+const UpcomingServiceRow = memo(function UpcomingServiceRow({ C, styles, job, onPress }: any) {
+  const dateLabel = job.next_date ? formatRelativeDate(job.next_date) : "";
+  const freqLabel = FREQ_LABEL[job.frequency] || job.frequency;
+  const color = SCHEDULE_CATEGORY_COLOR[job.category] || C.orange;
+  const icon = SCHEDULE_CATEGORY_ICON[job.category] || "calendar";
+  return (
+    <TouchableOpacity style={styles.home.activeRow} activeOpacity={0.8} onPress={onPress}>
+      <View style={[styles.home.activeIconWrap, { backgroundColor: color + "22" }]}>
+        <Ionicons name={icon as any} size={20} color={color} />
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text style={styles.home.activeTitle}>{job.category}</Text>
+        <Text style={styles.home.activeSubtitle} numberOfLines={1}>
+          {dateLabel}
+          {job.preferred_time ? `  •  ${job.preferred_time}` : ""}
+          {freqLabel ? `  •  ${freqLabel}` : ""}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={16} color={C.grey3} style={{ marginLeft: 6 }} />
+    </TouchableOpacity>
+  );
+});
+
+const NeedHelpCard = memo(function NeedHelpCard({ C, styles, artisans, onPress }: any) {
+  const preview = artisans.slice(0, 4);
+  return (
+    <View style={styles.home.needCard}>
+      <Text style={styles.home.needTitle}>Need help now?</Text>
+      <Text style={styles.home.needSub}>{artisans.length} verified artisans are online near you.</Text>
+      <View style={styles.home.needRow}>
+        <TouchableOpacity style={styles.home.needBtn} activeOpacity={0.85} onPress={onPress}>
+          <Text style={styles.home.needBtnTxt}>Find One Now  →</Text>
+        </TouchableOpacity>
+        <View style={{ alignItems: "center" }}>
+          <View style={styles.home.avatarStack}>
+            {preview.map((a: any, i: number) => {
+              const uri = photoUrl(a.profile_photo);
+              return (
+                <View
+                  key={a.id ?? i}
+                  style={[styles.home.avatarStackItem, i > 0 && { marginLeft: -12 }]}
+                >
+                  {uri ? (
+                    <Image source={{ uri }} style={styles.home.avatarStackImg} />
+                  ) : (
+                    <View style={[styles.home.avatarStackImg, styles.home.avatarStackFallback]}>
+                      <Ionicons name="person" size={14} color="#ffffff" />
+                    </View>
+                  )}
+                </View>
+              );
+            })}
+          </View>
+          <View style={styles.home.onlineRow}>
+            <View style={styles.home.onlineDot} />
+            <Text style={styles.home.onlineTxt}>{artisans.length} Online</Text>
+          </View>
+        </View>
+      </View>
+    </View>
+  );
+});
+
+const CATEGORY_ICON: Record<string, string> = {
+  "AC Technician": "snow",
+  "Electrician": "flash",
+  "Plumber": "water",
+  "Cleaner": "sparkles",
+  "Painter": "color-palette",
+  "Carpenter": "hammer",
+  "Welder": "flame",
+  "Generator Repair": "flash",
+  "Tiler": "home",
+  "Fumigation": "bug",
+  "CCTV / Security": "videocam",
+  "Auto Mechanic": "car",
+};
+
+function jobSubtitle(status: string) {
+  switch (status) {
+    case "in_progress": return "Technician is on the way";
+    case "accepted":    return "Artisan assigned to your job";
+    case "pending":     return "Waiting for an artisan to accept";
+    default:            return "";
+  }
+}
+
+const HomeActiveJobRow = memo(function HomeActiveJobRow({ C, styles, job, onPress }: any) {
+  const colors = statusColor(C);
+  const color = colors[job.status] || C.blue;
+  const icon = CATEGORY_ICON[job.category] || "construct";
+  return (
+    <TouchableOpacity style={styles.home.activeRow} activeOpacity={0.8} onPress={onPress}>
+      <View style={[styles.home.activeIconWrap, { backgroundColor: color + "22" }]}>
+        <Ionicons name={icon as any} size={20} color={color} />
+      </View>
+      <View style={{ flex: 1 }}>
+        <Text style={styles.home.activeTitle}>{job.category}</Text>
+        <Text style={[styles.home.activeSubtitle, { color }]} numberOfLines={1}>
+          {jobSubtitle(job.status)}
+        </Text>
+        {!!job.eta && <Text style={styles.home.activeEta}>ETA: {job.eta}</Text>}
+      </View>
+      <View style={[styles.home.activePill, { backgroundColor: color + "22", borderColor: color + "55" }]}>
+        <Text style={[styles.home.activePillTxt, { color }]}>
+          {STATUS_LABEL[job.status] || job.status}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={16} color={C.grey3} style={{ marginLeft: 6 }} />
+    </TouchableOpacity>
+  );
+});
+
+const QuickCard = memo(function QuickCard({ C, styles, icon, label, sub, badge, onPress }: any) {
+  return (
+    <TouchableOpacity style={styles.home.quickCard} activeOpacity={0.8} onPress={onPress}>
+      <View style={styles.home.quickIconWrap}>
+        <Ionicons name={icon} size={22} color={C.orange} />
+        {!!badge && badge > 0 && (
+          <View style={styles.home.quickBadge}>
+            <Text style={styles.home.quickBadgeTxt}>{badge}</Text>
+          </View>
+        )}
+      </View>
+      <Text style={styles.home.quickLabel}>{label}</Text>
+      <Text style={styles.home.quickSub}>{sub}</Text>
+    </TouchableOpacity>
+  );
+});
+
+function JobTab({ C, styles, jobs, loading }: any) {
+  if (loading) return <ActivityIndicator color={C.orange} style={{ marginTop: 40 }} />;
+  if (jobs.length === 0) {
+    return (
+      <View style={styles.home.emptyBox}>
+        <Text style={styles.home.emptyEmoji}>🧰</Text>
+        <Text style={styles.home.emptyTitle}>You haven't posted any jobs yet.</Text>
+        <Text style={styles.home.emptySub}>
+          Tap "Post a Job Now" on Home to connect with trusted artisans near you.
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View style={{ paddingHorizontal: 16, paddingTop: 16 }}>
+      {jobs.map((j: any) => <JobCard key={j.id} C={C} styles={styles} job={j} />)}
+    </View>
+  );
+}
+
+const JobCard = memo(function JobCard({ C, styles, job }: any) {
+  const colors = statusColor(C);
+  const color = colors[job.status] || C.grey2;
+  const label = STATUS_LABEL[job.status] || job.status;
+  const img = photoUrl(job.profile_photo);
+  return (
+    <View style={styles.jc.card}>
+      {img ? (
+        <Image source={{ uri: img }} style={styles.jc.avatar} />
+      ) : (
+        <View style={[styles.jc.avatar, styles.jc.avatarFallback]}>
+          <Ionicons name="construct" size={20} color={C.orange} />
+        </View>
+      )}
+      <View style={{ flex: 1 }}>
+        <Text style={styles.jc.title} numberOfLines={1}>{job.category}</Text>
+        <Text style={styles.jc.meta} numberOfLines={1}>📍 {job.location || job.lga || "Lagos"}</Text>
+        <Text style={styles.jc.meta}>
+          🕐 {job.created_at
+            ? new Date(job.created_at).toLocaleDateString("en-NG", { day: "2-digit", month: "short" })
+            : ""}
+        </Text>
+      </View>
+      <View style={[styles.jc.statusPill, { backgroundColor: color + "22", borderColor: color + "55" }]}>
+        <Text style={[styles.jc.statusTxt, { color }]}>{label}</Text>
+      </View>
+    </View>
+  );
+});
+
+function ActiveTab({ C, styles, job, onOpenChat }: any) {
+  if (!job) {
+    return (
+      <View style={styles.home.emptyBox}>
+        <Text style={styles.home.emptyEmoji}>✅</Text>
+        <Text style={styles.home.emptyTitle}>No active job right now.</Text>
+        <Text style={styles.home.emptySub}>
+          When you post a job and it's accepted, its live status shows up here.
+        </Text>
+      </View>
+    );
+  }
+  const colors = statusColor(C);
+  const color = colors[job.status] || C.orange;
+  const label = STATUS_LABEL[job.status] || job.status;
+  const img = photoUrl(job.profile_photo);
+  return (
+    <View style={{ paddingHorizontal: 16, paddingTop: 16 }}>
+      <View style={styles.at.card}>
+        <View style={[styles.at.statusPill, { backgroundColor: color + "22", borderColor: color + "55" }]}>
+          <View style={[styles.at.statusDot, { backgroundColor: color }]} />
+          <Text style={[styles.at.statusTxt, { color }]}>{label}</Text>
+        </View>
+        <Text style={styles.at.category}>{job.category}</Text>
+        <Text style={styles.at.meta}>📍 {job.location || job.lga || "Lagos"}</Text>
+        {job.artisan_name && (
+          <View style={styles.at.artisanRow}>
+            {img ? (
+              <Image source={{ uri: img }} style={styles.at.artisanAvatar} />
+            ) : (
+              <View style={[styles.at.artisanAvatar, styles.at.artisanAvatarFallback]}>
+                <Ionicons name="person" size={18} color="#ffffff" />
+              </View>
+            )}
+            <View style={{ flex: 1 }}>
+              <Text style={styles.at.artisanName}>{job.artisan_name}</Text>
+              <Text style={styles.at.artisanSub}>Assigned artisan</Text>
+            </View>
+          </View>
+        )}
+        <TouchableOpacity style={styles.at.chatBtn} activeOpacity={0.85} onPress={onOpenChat}>
+          <Ionicons name="chatbubble-ellipses" size={17} color="#ffffff" />
+          <Text style={styles.at.chatBtnTxt}>  Chat with artisan</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+function ProfileTab({
+  C, styles, displayName, profilePhoto, uploadingPhoto, onPickPhoto,
+  savedArtisans, loadingSaved, onUnsave, onLogout, onInvite, onMenuItem,
+}: any) {
+  const menuItems = [
+    { icon: "person-add-outline",    label: "Invite Friends",  onPress: onInvite },
+    { icon: "card-outline",          label: "Payments",        onPress: () => onMenuItem("Payments") },
+    { icon: "notifications-outline", label: "Notifications",   onPress: () => onMenuItem("Notifications") },
+    { icon: "help-circle-outline",   label: "Help & Support",  onPress: () => onMenuItem("Help & Support") },
+    { icon: "settings-outline",      label: "Settings",        onPress: () => onMenuItem("Settings") },
+  ];
+  return (
+    <View style={{ paddingHorizontal: 16, paddingTop: 16 }}>
+      <View style={styles.pf.card}>
+        <TouchableOpacity style={styles.pf.avatarWrap} activeOpacity={0.8} onPress={onPickPhoto}>
+          {profilePhoto ? (
+            <Image
+              source={{ uri: photoUrl(profilePhoto) ?? undefined }}
+              style={styles.pf.avatarImg}
+            />
+          ) : (
+            <View style={styles.pf.avatar}>
+              <Ionicons name="person" size={26} color="#ffffff" />
+            </View>
+          )}
+          <View style={styles.pf.avatarEditBadge}>
+            {uploadingPhoto ? (
+              <ActivityIndicator size="small" color="#ffffff" />
+            ) : (
+              <Ionicons name="camera" size={13} color="#ffffff" />
+            )}
+          </View>
+        </TouchableOpacity>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.pf.name}>{displayName}</Text>
+          <Text style={styles.pf.role}>Customer</Text>
+        </View>
+      </View>
+      <Text style={styles.home.sectionTitle}>Saved Artisans</Text>
+      {loadingSaved ? (
+        <ActivityIndicator color={C.orange} style={{ marginVertical: 20 }} />
+      ) : savedArtisans.length === 0 ? (
+        <Text style={styles.pf.emptySmall}>No saved artisans yet.</Text>
+      ) : (
+        savedArtisans.map((a: any) => (
+          <View key={a.saved_id} style={styles.pf.savedRow}>
+            <Text style={styles.pf.savedName} numberOfLines={1}>{a.full_name}</Text>
+            <Text style={styles.pf.savedCat} numberOfLines={1}>{a.category}</Text>
+            <TouchableOpacity onPress={() => onUnsave(a.artisan_id)}>
+              <Ionicons name="close-circle" size={20} color={C.grey3} />
+            </TouchableOpacity>
+          </View>
+        ))
+      )}
+      <Text style={styles.home.sectionTitle}>Settings</Text>
+      {menuItems.map(item => (
+        <TouchableOpacity
+          key={item.label}
+          style={styles.pf.menuRow}
+          activeOpacity={0.7}
+          onPress={item.onPress}
+        >
+          <Ionicons name={item.icon as any} size={19} color={C.grey1} />
+          <Text style={styles.pf.menuTxt}>{item.label}</Text>
+          <Ionicons name="chevron-forward" size={16} color={C.grey3} />
+        </TouchableOpacity>
+      ))}
+      <TouchableOpacity style={styles.pf.logoutBtn} onPress={onLogout} activeOpacity={0.8}>
+        <Ionicons name="log-out-outline" size={18} color={C.red} />
+        <Text style={styles.pf.logoutTxt}>  Logout</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ─── Styles ───────────────────────────────────────────────────────────────────
+
+function buildStyles(C: Theme) {
+  const s = StyleSheet.create({
+    root:           { flex: 1, backgroundColor: C.bg },
+    header:         { paddingHorizontal: 16, paddingBottom: 16 },
+    headerTopRow:   { flexDirection: "row", alignItems: "center", marginBottom: 14 },
+    hamburgerBtn:   { width: 38, height: 38, borderRadius: 12, backgroundColor: C.surface, alignItems: "center", justifyContent: "center", marginRight: 10 },
+    logo:           { color: C.orange, fontSize: 22, fontWeight: "900" },
+    bellBtn:        { width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center", marginRight: 10 },
+    bellBadge:      { position: "absolute", top: 2, right: 2, minWidth: 16, height: 16, borderRadius: 8, backgroundColor: "#ef4444", alignItems: "center", justifyContent: "center", paddingHorizontal: 3 },
+    bellBadgeTxt:   { color: "#ffffff", fontSize: 9, fontWeight: "900" },
+    headerAvatar:   { width: 38, height: 38, borderRadius: 19, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", overflow: "hidden" },
+    headerAvatarImg:{ width: 38, height: 38, borderRadius: 19 },
+    browseCloseBtn: { position: "absolute", right: 16, width: 36, height: 36, borderRadius: 18, backgroundColor: "rgba(0,0,0,0.55)", alignItems: "center", justifyContent: "center", zIndex: 60 },
+    greeting:       { color: C.grey2, fontSize: 13, fontWeight: "600" },
+    brand:          { color: C.text, fontSize: 22, fontWeight: "900", marginTop: 2 },
+  });
+
+  const nav = StyleSheet.create({
+    wrap:          { flexDirection: "row", alignItems: "flex-end", justifyContent: "space-around", position: "absolute", left: 0, right: 0, bottom: 0, backgroundColor: C.navBg, borderTopWidth: 1, borderTopColor: C.border, paddingTop: 10, elevation: 20, zIndex: 20 },
+    item:          { alignItems: "center", gap: 3, paddingVertical: 4, width: 64 },
+    itemTxt:       { color: C.grey2, fontSize: 11, fontWeight: "700" },
+    centerBtn:     { width: 58, height: 58, borderRadius: 29, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", marginTop: -28, borderWidth: 4, borderColor: C.bg, shadowColor: C.orange, shadowOpacity: 0.5, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 6 },
+    centerBadge:   { position: "absolute", top: -4, right: -4, minWidth: 20, height: 20, borderRadius: 10, backgroundColor: "#ef4444", alignItems: "center", justifyContent: "center", paddingHorizontal: 4, borderWidth: 2, borderColor: C.bg },
+    centerBadgeTxt:{ color: "#ffffff", fontSize: 10, fontWeight: "900" },
+  });
+
+  const home = StyleSheet.create({
+hero:           { margin: 16, backgroundColor: C.mode === "dark" ? "#0d1f14" : "#eaf7ee", borderRadius: 18, padding: 14, borderWidth: 1, borderColor: "rgba(34,197,94,0.2)" },
+  heroKicker:     { color: C.green, fontSize: 12, fontWeight: "800", marginBottom: 4 },
+  heroTitle:      { color: C.text, fontSize: 17, fontWeight: "900", lineHeight: 23, marginBottom: 12 },
+heroBtn:        { flexDirection: "row", alignItems: "center", justifyContent: "center", backgroundColor: C.orange, borderRadius: 30, paddingVertical: 12 },
+heroBtnTxt:     { color: "#ffffff", fontWeight: "900", fontSize: 14 },
+heroTrust:      { flexDirection: "row", alignItems: "center", justifyContent: "center", marginTop: 8 },
+    heroTrustTxt:   { color: C.grey2, fontSize: 11.5 },
+    sectionTitle:   { color: C.text, fontSize: 17, fontWeight: "900", marginHorizontal: 16, marginTop: 8, marginBottom: 12 },
+    quickGrid:      { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", paddingHorizontal: 16 },
+    quickCard:      { width: "48%", backgroundColor: C.surface, borderRadius: 18, borderWidth: 1, borderColor: C.border, padding: 16, marginBottom: 12 },
+    quickIconWrap:  { width: 42, height: 42, borderRadius: 14, backgroundColor: C.orangeDim, alignItems: "center", justifyContent: "center", marginBottom: 10, position: "relative" },
+    quickBadge:     { position: "absolute", top: -6, right: -6, minWidth: 18, height: 18, borderRadius: 9, backgroundColor: "#ef4444", alignItems: "center", justifyContent: "center", paddingHorizontal: 4, borderWidth: 1.5, borderColor: C.surface },
+    quickBadgeTxt:  { color: "#ffffff", fontSize: 10, fontWeight: "900" },
+    quickLabel:     { color: C.text, fontSize: 14, fontWeight: "800", marginBottom: 2 },
+    quickSub:       { color: C.grey2, fontSize: 11.5 },
+    emptyBox:       { alignItems: "center", paddingHorizontal: 32, paddingTop: 70, gap: 8 },
+    emptyEmoji:     { fontSize: 40, marginBottom: 6 },
+    emptyTitle:     { color: C.text, fontSize: 16, fontWeight: "800", textAlign: "center" },
+    emptySub:       { color: C.grey2, fontSize: 13, textAlign: "center", lineHeight: 19 },
+    needCard:       { marginHorizontal: 16, marginTop: 6, marginBottom: 22, backgroundColor: C.mode === "dark" ? "#0d1f14" : "#eaf7ee", borderRadius: 20, padding: 18, borderWidth: 1, borderColor: "rgba(34,197,94,0.2)" },
+    needTitle:      { color: C.text, fontSize: 16, fontWeight: "900", marginBottom: 4 },
+    needSub:        { color: C.grey2, fontSize: 12.5, marginBottom: 16 },
+    needRow:        { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+    needBtn:        { backgroundColor: "#ffffff", borderRadius: 24, paddingHorizontal: 18, paddingVertical: 12 },
+    needBtnTxt:     { color: "#111111", fontWeight: "800", fontSize: 13 },
+    avatarStack:    { flexDirection: "row", alignItems: "center" },
+    avatarStackItem:{ borderRadius: 18, borderWidth: 2, borderColor: C.mode === "dark" ? "#0d1f14" : "#eaf7ee" },
+    avatarStackImg: { width: 32, height: 32, borderRadius: 16 },
+    avatarStackFallback: { backgroundColor: C.orange, alignItems: "center", justifyContent: "center" },
+    onlineRow:      { flexDirection: "row", alignItems: "center", gap: 5, marginTop: 6 },
+    onlineDot:      { width: 7, height: 7, borderRadius: 3.5, backgroundColor: C.green },
+    onlineTxt:      { color: C.green, fontSize: 11.5, fontWeight: "700" },
+    sectionRow:     { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginHorizontal: 16, marginTop: 8, marginBottom: 12 },
+    sectionRowTitle:{ color: C.text, fontSize: 17, fontWeight: "900" },
+    viewAllTxt:     { color: C.orange, fontSize: 13, fontWeight: "800" },
+    activeRow:      { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: C.surface, borderRadius: 16, borderWidth: 1, borderColor: C.border, padding: 14, marginBottom: 10 },
+    activeIconWrap: { width: 42, height: 42, borderRadius: 14, alignItems: "center", justifyContent: "center" },
+    activeTitle:    { color: C.text, fontSize: 14.5, fontWeight: "800" },
+    activeSubtitle: { fontSize: 12, fontWeight: "600", marginTop: 2, color: C.grey2 },
+    activeEta:      { color: C.grey2, fontSize: 11, marginTop: 2 },
+    activePill:     { borderRadius: 10, borderWidth: 1, paddingHorizontal: 9, paddingVertical: 5 },
+    activePillTxt:  { fontSize: 10.5, fontWeight: "800" },
+  });
+
+  const jc = StyleSheet.create({
+    card:          { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: C.surface, borderRadius: 16, borderWidth: 1, borderColor: C.border, padding: 12, marginBottom: 10 },
+    avatar:        { width: 44, height: 44, borderRadius: 12 },
+    avatarFallback:{ backgroundColor: C.surface2, alignItems: "center", justifyContent: "center" },
+    title:         { color: C.text, fontWeight: "800", fontSize: 14 },
+    meta:          { color: C.grey2, fontSize: 11.5, marginTop: 2 },
+    statusPill:    { borderRadius: 10, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 5 },
+    statusTxt:     { fontSize: 11, fontWeight: "800" },
+  });
+
+  const at = StyleSheet.create({
+    card:                { backgroundColor: C.surface, borderRadius: 20, borderWidth: 1, borderColor: C.border, padding: 18 },
+    statusPill:          { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", borderRadius: 10, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 12, gap: 6 },
+    statusDot:           { width: 6, height: 6, borderRadius: 3 },
+    statusTxt:           { fontSize: 11.5, fontWeight: "800" },
+    category:            { color: C.text, fontSize: 19, fontWeight: "900", marginBottom: 4 },
+    meta:                { color: C.grey2, fontSize: 13, marginBottom: 16 },
+    artisanRow:          { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: C.surface2, borderRadius: 12, padding: 10, marginBottom: 16 },
+    artisanAvatar:       { width: 38, height: 38, borderRadius: 19 },
+    artisanAvatarFallback:{ backgroundColor: C.orange, alignItems: "center", justifyContent: "center" },
+    artisanName:         { color: C.text, fontWeight: "800", fontSize: 13.5 },
+    artisanSub:          { color: C.grey2, fontSize: 11 },
+    chatBtn:             { flexDirection: "row", alignItems: "center", justifyContent: "center", backgroundColor: C.orange, borderRadius: 14, paddingVertical: 14 },
+    chatBtnTxt:          { color: "#ffffff", fontWeight: "900", fontSize: 14.5 },
+  });
+
+  const pf = StyleSheet.create({
+    card:           { flexDirection: "row", alignItems: "center", gap: 14, backgroundColor: C.surface, borderRadius: 18, borderWidth: 1, borderColor: C.border, padding: 16, marginBottom: 8 },
+    avatar:         { width: 54, height: 54, borderRadius: 27, backgroundColor: C.orange, alignItems: "center", justifyContent: "center" },
+    avatarWrap:     { position: "relative" },
+    avatarImg:      { width: 54, height: 54, borderRadius: 27 },
+    avatarEditBadge:{ position: "absolute", bottom: -2, right: -2, width: 22, height: 22, borderRadius: 11, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", borderWidth: 2, borderColor: C.surface },
+    name:           { color: C.text, fontSize: 17, fontWeight: "900" },
+    role:           { color: C.green, fontSize: 12.5, fontWeight: "700", marginTop: 2 },
+    emptySmall:     { color: C.grey2, fontSize: 13, marginHorizontal: 16, marginBottom: 8 },
+    savedRow:       { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: C.surface, borderRadius: 14, borderWidth: 1, borderColor: C.border, padding: 12, marginBottom: 8 },
+    savedName:      { color: C.text, fontWeight: "800", fontSize: 13.5, flex: 1 },
+    savedCat:       { color: C.grey2, fontSize: 11.5 },
+    menuRow:        { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: C.surface, borderRadius: 14, borderWidth: 1, borderColor: C.border, padding: 14, marginBottom: 8 },
+    menuTxt:        { color: C.grey1, fontSize: 14, fontWeight: "700", flex: 1 },
+    logoutBtn:      { flexDirection: "row", alignItems: "center", justifyContent: "center", paddingVertical: 16, marginTop: 8 },
+    logoutTxt:      { color: C.red, fontWeight: "800", fontSize: 14.5 },
+  });
+
+  const ov = StyleSheet.create({
+    overlay: { position: "absolute", top: 0, left: 0, right: 0, backgroundColor: C.mode === "dark" ? "#0a0a0a" : "#ffffff", elevation: 12 },
+  });
+
+  const drawer = StyleSheet.create({
+    backdrop:      { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 40 },
+    panel:         { position: "absolute", top: 0, left: 0, bottom: 0, width: DRAWER_WIDTH, backgroundColor: C.surface, paddingHorizontal: 20, zIndex: 50, borderRightWidth: 1, borderRightColor: C.border, elevation: 24, shadowColor: "#000", shadowOpacity: 0.3, shadowRadius: 12, shadowOffset: { width: 4, height: 0 } },
+    closeBtn:      { width: 32, height: 32, borderRadius: 16, backgroundColor: C.surface2, alignItems: "center", justifyContent: "center", marginBottom: 10 },
+    logo:          { color: C.orange, fontSize: 30, fontWeight: "900" },
+    tagline:       { color: C.grey2, fontSize: 13, marginTop: 2 },
+    item:          { flexDirection: "row", alignItems: "center", gap: 14, paddingVertical: 13, paddingHorizontal: 10, borderRadius: 12, marginBottom: 2 },
+    itemActive:    { backgroundColor: C.orangeDim },
+    itemTxt:       { color: C.text, fontSize: 15, fontWeight: "700", flex: 1 },
+    itemBadge:     { minWidth: 22, height: 22, borderRadius: 11, backgroundColor: "#ef4444", alignItems: "center", justifyContent: "center", paddingHorizontal: 5 },
+    itemBadgeTxt:  { color: "#ffffff", fontSize: 11, fontWeight: "900" },
+    divider:       { height: 1, backgroundColor: C.border, marginVertical: 16 },
+    profileRow:    { flexDirection: "row", alignItems: "center", gap: 12 },
+    profileAvatar: { width: 42, height: 42, borderRadius: 21, backgroundColor: C.orange, alignItems: "center", justifyContent: "center" },
+    profileAvatarImg:{ width: 42, height: 42, borderRadius: 21 },
+    profileName:   { color: C.text, fontSize: 15, fontWeight: "800" },
+    profileRole:   { color: C.green, fontSize: 12, fontWeight: "700", marginTop: 1 },
+    darkModeRow:   { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 4 },
+    darkModeTxt:   { color: C.text, fontSize: 15, fontWeight: "700" },
+    trustBox:      { flexDirection: "row", gap: 10, backgroundColor: C.greenDim, borderRadius: 16, borderWidth: 1, borderColor: "rgba(34,197,94,0.2)", padding: 14, marginTop: 20, marginBottom: 30 },
+    trustIconWrap: { width: 28, height: 28, borderRadius: 14, backgroundColor: C.mode === "dark" ? "#0d1f14" : "#ffffff", alignItems: "center", justifyContent: "center" },
+    trustTitle:    { color: C.text, fontSize: 13.5, fontWeight: "800", marginBottom: 4 },
+    trustSub:      { color: C.grey2, fontSize: 11.5, lineHeight: 16 },
+  });
+
+  return { s, nav, home, jc, at, pf, ov, drawer };
+}
