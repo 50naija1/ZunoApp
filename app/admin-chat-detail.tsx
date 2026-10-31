@@ -4,21 +4,26 @@
 // copy per message; this never touches the live customer/artisan chat.
 // Now with tap-to-zoom images and tap-to-play video, matching the
 // customer/artisan chat screens' own image/video viewers.
+//
+// NEW: "Block this chat" switch (right = block, left = unblock).
+// An admin block can only be lifted by an admin. Support chats are never
+// blocked (the server refuses). Every action is written to admin_audit_logs.
 
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import {
-    ActivityIndicator,
-    Alert,
-    Image,
-    Modal,
-    ScrollView,
-    StatusBar,
-    StyleSheet,
-    Text,
-    TouchableOpacity,
-    View,
+  ActivityIndicator,
+  Alert,
+  Image,
+  Modal,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Switch,
+  Text,
+  TouchableOpacity,
+  View,
 } from "react-native";
 import { VideoPlayerModal } from "../components/chat/VideoPlayerModal";
 import { useAuth } from "../services/context";
@@ -59,6 +64,7 @@ type ConversationDetail = {
   conversation_public_id: string;
   job_id: number | null;
   conversation_status: string;
+  blocked_by?: string | null;
   started_at: string;
   last_message_at: string | null;
   job_category: string | null;
@@ -98,6 +104,7 @@ export default function AdminChatDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [blockBusy, setBlockBusy] = useState(false);
 
   // ── Full-screen viewers ───────────────────────────────────────────────
   const [viewImage, setViewImage] = useState<string | null>(null);
@@ -162,6 +169,46 @@ export default function AdminChatDetailScreen() {
     setDeletingId(null);
   };
 
+  // ── Block / unblock this chat (admin) ─────────────────────────────────
+  const toggleChatBlock = (turnOn: boolean) => {
+    if (!conversation || blockBusy) return;
+    Alert.alert(
+      turnOn ? "Block this chat?" : "Unblock this chat?",
+      turnOn
+        ? "Neither the customer nor the artisan will be able to send messages in this chat. Only an admin can unblock it."
+        : "The customer and artisan will be able to message each other again.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: turnOn ? "Block" : "Unblock",
+          style: turnOn ? "destructive" : "default",
+          onPress: async () => {
+            setBlockBusy(true);
+            try {
+              const res = await fetch(
+                `${API}/admin/messages/conversations/${public_id}/${turnOn ? "block" : "unblock"}`,
+                { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } }
+              );
+              const data = await res.json().catch(() => ({} as any));
+              if (res.ok && data.success) {
+                setConversation(prev =>
+                  prev
+                    ? { ...prev, conversation_status: turnOn ? "blocked" : "active", blocked_by: turnOn ? "admin" : null }
+                    : prev
+                );
+              } else {
+                Alert.alert("Could not update", data.message || "Please try again.");
+              }
+            } catch {
+              Alert.alert("Network error", "Check your connection and try again.");
+            }
+            setBlockBusy(false);
+          },
+        },
+      ]
+    );
+  };
+
   if (loading) {
     return (
       <View style={[s.root, s.center]}>
@@ -185,6 +232,8 @@ export default function AdminChatDetailScreen() {
   }
 
   const artisanPhoto = photoUrl(conversation.artisan_photo);
+  const isBlocked = conversation.conversation_status === "blocked";
+  const isAdminBlock = isBlocked && conversation.blocked_by === "admin";
 
   return (
     <View style={s.root}>
@@ -242,6 +291,32 @@ export default function AdminChatDetailScreen() {
             <Text style={s.infoLabel}>Last Message</Text>
             <Text style={s.infoValueSmall}>{formatFullTimestamp(conversation.last_message_at)}</Text>
           </View>
+        </View>
+
+        {/* ── Block this chat (admin switch) ─────────────────────────── */}
+        <View style={s.blockCard}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.blockTitle}>Block this chat</Text>
+            <Text style={s.blockSub}>
+              {isBlocked
+                ? conversation.blocked_by === "admin"
+                  ? "Blocked by admin. Only an admin can unblock."
+                  : conversation.blocked_by === "artisan"
+                    ? "Currently blocked by the artisan. Switch on to take over as admin."
+                    : "Currently blocked by the customer. Switch on to take over as admin."
+                : "Slide right to stop both sides from sending messages."}
+            </Text>
+          </View>
+          {blockBusy ? (
+            <ActivityIndicator color={C.orange} />
+          ) : (
+            <Switch
+              value={isAdminBlock}
+              onValueChange={toggleChatBlock}
+              trackColor={{ false: "#3a3a40", true: C.red }}
+              thumbColor="#ffffff"
+            />
+          )}
         </View>
 
         <Text style={s.sectionTitle}>MESSAGE HISTORY</Text>
@@ -365,6 +440,14 @@ const s = StyleSheet.create({
   infoValueSmall: { color: C.grey1, fontSize: 12, fontWeight: "700" },
   statusPill: { backgroundColor: C.greenDim, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 },
   statusPillTxt: { color: C.green, fontSize: 11, fontWeight: "800" },
+
+  blockCard: {
+    flexDirection: "row", alignItems: "center", gap: 12,
+    backgroundColor: C.card, borderRadius: 14, borderWidth: 1, borderColor: C.border,
+    marginHorizontal: 16, marginBottom: 16, padding: 14,
+  },
+  blockTitle: { color: C.white, fontSize: 15, fontWeight: "800" },
+  blockSub: { color: C.grey2, fontSize: 12, marginTop: 3, lineHeight: 17 },
 
   sectionTitle: { color: C.grey2, fontSize: 12, fontWeight: "800", letterSpacing: 1, marginHorizontal: 16, marginBottom: 10 },
   emptyBox: { alignItems: "center", justifyContent: "center", paddingVertical: 40 },

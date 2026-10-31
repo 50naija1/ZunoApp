@@ -2,8 +2,10 @@ import * as BackgroundFetch from "expo-background-fetch";
 import Constants from "expo-constants";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
+import { router } from "expo-router";
 import * as TaskManager from "expo-task-manager";
-import { Alert, Linking, Platform } from "react-native";
+import * as WebBrowser from "expo-web-browser";
+import { Alert, AppState, Linking, Platform } from "react-native";
 
 const API = "https://zuno.ng/api";
 
@@ -124,10 +126,74 @@ async function displayRichNotification(data: Record<string, unknown>) {
   }
 }
 
+// ── Chat request hand-off ────────────────────────────────────────────────────
+// A tapped "New Chat Request" notification carries the request id. The artisan
+// dashboard registers a handler when it is on screen. If the app was closed
+// when the notification was tapped, the id waits here until the dashboard
+// registers, so the tap is never lost.
+let pendingChatRequestId: string | null = null;
+let chatRequestHandler: ((id: string) => void) | null = null;
+
+export function registerChatRequestHandler(h: ((id: string) => void) | null) {
+  chatRequestHandler = h;
+  if (h && pendingChatRequestId) {
+    const id = pendingChatRequestId;
+    pendingChatRequestId = null;
+    h(id);
+  }
+}
+
+function routeChatRequest(id: string) {
+  if (chatRequestHandler) chatRequestHandler(id);
+  else pendingChatRequestId = id;
+}
+
 // ── Shared logic for what happens when any notification is tapped ──────────
 // Used by both Expo's tap listener (text-only notifications) and notifee's
 // tap listener (rich image notifications), so tap behavior is identical
 // either way.
+
+// Tells the server a notification was tapped, so the dashboard can count opens.
+async function reportNotificationOpen(data: Record<string, unknown>) {
+  try {
+    const id = data?.notification_id;
+    if (!id) return;
+    const tokenData = await Notifications.getDevicePushTokenAsync();
+    const fcmToken = tokenData?.data;
+    if (!fcmToken) return;
+    const res = await fetch(`${API}/notifications/${encodeURIComponent(String(id))}/open`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fcm_token: fcmToken }),
+    });
+    console.log("[Push] open reported:", String(id), res.status);
+  } catch (e) {
+    console.log("[Push] open report failed:", String(e));
+  }
+}
+
+function openLinkSafely(link: string) {
+  const open = () => {
+    WebBrowser.openBrowserAsync(link).catch((e) => {
+      console.log("[Push] WebBrowser FAILED:", String(e));
+      Linking.openURL(link).catch((e2) => {
+        console.log("[Push] openURL FAILED:", String(e2));
+        router.push({ pathname: "/notification-link", params: { url: link } } as any);
+      });
+    });
+  };
+  if (AppState.currentState === "active") {
+    setTimeout(open, 300);
+    return;
+  }
+  const sub = AppState.addEventListener("change", (state) => {
+    if (state === "active") {
+      sub.remove();
+      setTimeout(open, 600);
+    }
+  });
+}
+
 function handleNotificationTapData(
   data: Record<string, unknown>,
   onJobAlert: (jobId: string) => void,
@@ -142,8 +208,21 @@ function handleNotificationTapData(
     }
   }
 
+  // New chat request from a customer: open the exact request screen.
+  if (data?.type === "chat_request" && data?.request_id) {
+    routeChatRequest(String(data.request_id));
+    console.log("[Push] Chat request notification tapped");
+    clearNotificationBadge();
+    return;
+  }
+
   if (data?.deep_link === "external_url" && data?.deep_link_param) {
-    Linking.openURL(String(data.deep_link_param)).catch(() => {});
+    const link = String(data.deep_link_param);
+    if (link.startsWith("https://")) {
+      openLinkSafely(link);
+    } else {
+      console.log("[Push] Blocked non-https link:", link);
+    }
     console.log("[Push] External link notification tapped");
     clearNotificationBadge();
     return;
@@ -155,6 +234,9 @@ function handleNotificationTapData(
       onScheduleReminder(scheduleId ? String(scheduleId) : "");
       console.log("[Push] Schedule reminder notification tapped");
     }
+  } else if (data?.type === "upgrade_nudge") {
+    router.push("/plans" as any);
+    console.log("[Push] Upgrade nudge tapped -> Plans");
   } else if (data?.type === "chat_message") {
     const conversationPublicId = data?.conversation_public_id as string;
     if (conversationPublicId && onChatMessage) {
@@ -392,6 +474,29 @@ export async function clearNotificationBadge() {
   }
 }
 
+// Ignores the same tap if it arrives twice within 5 seconds
+// (the listener and the cold-start check can both see one tap).
+const recentTaps = new Map<string, number>();
+
+function handleTapOnce(
+  data: Record<string, unknown>,
+  fallbackKey: string,
+  onJobAlert: (jobId: string) => void,
+  onChatMessage?: (conversationPublicId: string) => void,
+  onScheduleReminder?: (scheduleId: string) => void
+) {
+  const key = String(data?.notification_id || data?.request_id || fallbackKey || "");
+  const now = Date.now();
+  if (key) {
+    const last = recentTaps.get(key);
+    if (last && now - last < 5000) return;
+    recentTaps.set(key, now);
+  }
+  console.log("[Push] Handling tap:", JSON.stringify(data));
+  reportNotificationOpen(data);
+  handleNotificationTapData(data, onJobAlert, onChatMessage, onScheduleReminder);
+}
+
 // ── Listen for notification interactions ─────────────────────────────────────
 export function setupNotificationListeners(
   onJobAlert: (jobId: string) => void,
@@ -402,9 +507,17 @@ export function setupNotificationListeners(
   // User taps a normal (text-only) Expo notification
   const tapSub = Notifications.addNotificationResponseReceivedListener(response => {
     const data = response.notification.request.content.data as Record<string, unknown>;
-    console.log("[Push] Notification tapped:", data);
-    handleNotificationTapData(data, onJobAlert, onChatMessage, onScheduleReminder);
+    handleTapOnce(data, response.notification.request.identifier, onJobAlert, onChatMessage, onScheduleReminder);
   });
+
+  // App was closed and opened by tapping a notification
+  Notifications.getLastNotificationResponseAsync()
+    .then(response => {
+      if (!response) return;
+      const data = response.notification.request.content.data as Record<string, unknown>;
+      handleTapOnce(data, response.notification.request.identifier, onJobAlert, onChatMessage, onScheduleReminder);
+    })
+    .catch(() => {});
 
   // Notification arrives while app is in foreground
   const receiveSub = Notifications.addNotificationReceivedListener(notification => {
@@ -434,6 +547,7 @@ export function setupNotificationListeners(
         if (type === EventType.PRESS) {
           const data = (detail.notification?.data || {}) as Record<string, unknown>;
           console.log("[Push] notifee notification tapped:", data);
+          reportNotificationOpen(data);
           handleNotificationTapData(data, onJobAlert, onChatMessage, onScheduleReminder);
         }
       })
@@ -530,6 +644,12 @@ export function setupAdminNotificationListeners(
   const tapSub = Notifications.addNotificationResponseReceivedListener(response => {
     const data = response.notification.request.content.data as Record<string, unknown>;
     console.log("[AdminPush] Notification tapped:", data);
+    const adminLink = String(data?.deep_link_param || "");
+    if (data?.deep_link === "external_url" && adminLink.startsWith("https://")) {
+      Linking.openURL(adminLink).catch(() => {});
+      clearNotificationBadge();
+      return;
+    }
     if (data?.job_id) {
       onJobAlert(String(data.job_id));
     }
@@ -595,7 +715,7 @@ export async function setupGuestPushNotifications(guestSessionToken: string): Pr
           lightColor: "#f97316",
         });
       }
-      console.log("[GuestPush] Notification channel created with beep sound");
+      console.log("[GuestPush] Notification channels created with beep sound");
 
       // Dedicated loud channel for scheduled-job reminders (guests only —
       // artisans don't receive these).

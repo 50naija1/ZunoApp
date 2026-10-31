@@ -8,7 +8,9 @@ import {
   Alert,
   Animated,
   Image,
+  Keyboard,
   Modal,
+  Platform,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -18,9 +20,8 @@ import {
   View
 } from "react-native";
 import WebView from "react-native-webview";
-import { io as socketIO } from "socket.io-client";
 
-import { ConversationDetail } from "../../screens/GuestMessagesScreen";
+import { ConversationDetail, pushToChat } from "../../screens/GuestMessagesScreen";
 import { iconEmoji, useZunoCatalog } from "../../screens/useZunoCatalog";
 
 const API        = "https://zuno.ng/api";
@@ -475,6 +476,15 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   const [loading, setLoading] = useState(false);
   const [error,   setError]   = useState("");
 
+  const [kbH, setKbH] = useState(0);
+  useEffect(() => {
+    const showEv = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEv = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+    const a = Keyboard.addListener(showEv, e => setKbH(e.endCoordinates.height));
+    const b = Keyboard.addListener(hideEv, () => setKbH(0));
+    return () => { a.remove(); b.remove(); };
+  }, []);
+
   const dateOptions = useMemo(() => {
     const arr: Date[] = [];
     const start = new Date();
@@ -543,6 +553,24 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+    useEffect(() => {
+    (async () => {
+      try {
+        const stored = await AsyncStorage.getItem(SESSION_KEY);
+        if (!stored) return;
+        const parsed = JSON.parse(stored);
+        console.log("[session keys]", Object.keys(parsed), "phone:", parsed.phone);
+        if (parsed.phone) {
+          setJob(prev => ({
+            ...prev,
+            phone: parsed.phone,
+            name: prev.name || parsed.display_name || "",
+          }));
+        }
+      } catch {}
+    })();
+  }, []);
+
   const autoPostFiredRef = useRef(false);
   useEffect(() => {
     const autoPostParam = firstParam(params.autoPost);
@@ -567,6 +595,18 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   const [onlineArtisans,        setOnlineArtisans]        = useState(0);
   const [nearbyArtisans,        setNearbyArtisans]        = useState<any[]>([]);
   const nearbyPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    const [disc, setDisc] = useState<{ phase: "off" | "scanning" | "empty" | "expanding" | "support" | "results" | "error"; artisans: any[]; areas: string[]; expanded: boolean; error: string }>({ phase: "off", artisans: [], areas: [], expanded: false, error: "" });
+  const [discExpandedId, setDiscExpandedId] = useState<number | null>(null);
+  const [discChatBusy, setDiscChatBusy] = useState<number | null>(null);
+  const [discOffline, setDiscOffline] = useState<any[]>([]);
+  const [discUpdated, setDiscUpdated] = useState("");
+  const [discNote, setDiscNote] = useState("");
+  const [cr, setCr] = useState<{ phase: "idle" | "waiting" | "rejected" | "cancelled" | "expired" | "offline"; requestId: string; artisan: any }>({ phase: "idle", requestId: "", artisan: null });
+  const [crLeft, setCrLeft] = useState(0);
+  const crEndRef = useRef(0);
+  const discStartedRef = useRef<string | null>(null);
+  const requestIdRef = useRef<string>(`m_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
 
   const fetchNearbyArtisans = async (jid: string) => {
     try {
@@ -667,38 +707,75 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
     if (nearbyPollRef.current) { clearInterval(nearbyPollRef.current); nearbyPollRef.current = null; }
   };
 
-  // ── Open full-screen real chat ────────────────────────────────────────────
+  // ── Open chat (same route the dashboard uses) ─────────────────────────────
   const openChat = async () => {
-    if (!job.phone || !jobIdRef.current) return;
+    if (!jobIdRef.current) return;
     setChatLoading(true);
     try {
-      // Get guest session token using the phone number from the job
-      const accessRes = await fetch(`${API}/guest/access`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: job.phone }),
-      });
-      const accessData = await accessRes.json();
-      if (!accessData.success) { setChatLoading(false); return; }
-      const token = accessData.session_token;
-      setChatSessionToken(token);
+     const stored = await AsyncStorage.getItem(SESSION_KEY);
+      let token = stored ? JSON.parse(stored).token : null;
 
-      // Find the conversation for this job
-      const convRes = await fetch(`${API}/guest/conversations`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const convData = await convRes.json();
-      const match = (convData.conversations || []).find(
-        (c: any) => String(c.job_id) === String(jobIdRef.current)
-      );
-      if (match) setChatConvPublicId(match.public_id);
+      if (!token && job.phone) {
+        const ar = await fetch(`${API}/guest/access`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone: job.phone }),
+        });
+        const ad = await ar.json();
+        token = ad.session_token || null;
+      }
+
+           console.log("[openChat] token?", !!token, "jobId:", jobIdRef.current);
+      try {
+        const ar2 = await fetch(`${API}/guest/access`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone: job.phone }),
+        });
+        const ad2 = await ar2.json();
+        const r2 = await fetch(`${API}/guest/conversations`, {
+          headers: { Authorization: `Bearer ${ad2.session_token}` },
+        });
+        const d2 = await r2.json();
+        console.log("[openChat] PHONE-TOKEN convs:", JSON.stringify((d2.conversations || []).map((c: any) => ({ id: c.public_id, job: c.job_id, name: c.artisan_name }))), "phone:", job.phone);
+      } catch (e) {
+        console.log("[openChat] phone-token check failed", e);
+      }
+      if (!token) {
+        console.log("[openChat] no token");
+        Alert.alert("Please log in again");
+        setChatLoading(false);
+        return;
+      }
+      let match: any = null;
+      for (let i = 0; i < 4 && !match; i++) {
+        const r = await fetch(`${API}/guest/conversations`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const d = await r.json();
+        const list = d.conversations || [];
+        console.log("[openChat] convs:", JSON.stringify(list.map((c: any) => ({ id: c.public_id, job: c.job_id, name: c.artisan_name }))));
+
+        match =
+          list.find((c: any) => String(c.job_id) === String(jobIdRef.current)) ||
+          list.find((c: any) => c.artisan_name && c.artisan_name === acceptedArtisan?.full_name);
+
+        if (!match) await new Promise(res => setTimeout(res, 1200));
+      }
+
+      if (match) {
+        console.log("[openChat] opening", match.public_id);
+        pushToChat(router, match);
+      } else {
+        console.log("[openChat] no match found");
+        Alert.alert("Chat not ready", "Please try again in a moment.");
+      }
     } catch (e) {
-      console.log("[openChat] failed:", e);
+      console.log("[openChat] error:", e);
+      Alert.alert("Could not open chat", "Check your connection and try again.");
     }
     setChatLoading(false);
-    setShowChat(true);
   };
-
   const validateStep1 = () => {
     if (!job.service)  { setError("Please select a service.");    return false; }
     if (!job.location) { setError("Please enter your location."); return false; }
@@ -735,7 +812,13 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
     }
   };
 
-  const postJob = async () => {
+  const postJob = async (serviceOverride?: string) => {
+    const svc = serviceOverride || job.service;
+    const failSearch = (msg: string) => {
+      setLoading(false);
+      if (serviceOverride) setDisc({ phase: "error", artisans: [], areas: [], expanded: false, error: msg });
+      else setError(msg);
+    };
     setLoading(true);
     setError("");
     try {
@@ -743,22 +826,23 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          service: job.service, category: job.service,
+          service: svc, category: svc,
           location: job.location, lga: job.lga,
-          title: job.title || job.service,
-          description: job.description,
-          budget: job.budget || "0",
+          title: serviceOverride ? svc : (job.title || job.service),
+          description: serviceOverride ? "" : job.description,
+          budget: serviceOverride ? "0" : (job.budget || "0"),
           name: job.name, phone: job.phone,
           client_name: job.name, client_phone: job.phone,
           lat: gpsCoords?.lat ?? null,
           lng: gpsCoords?.lng ?? null,
+          request_id: requestIdRef.current,
+          discovery: true,
         }),
       });
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setError(data.message || `Server error (${res.status}). Please try again.`);
-        setLoading(false);
+        failSearch(data.message || `Server error (${res.status}). Please try again.`);
         return;
       }
 
@@ -766,90 +850,12 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
       const cid   = data.client_id || data.clientId || 0;
       setClientId(cid);
       jobIdRef.current = String(jobId);
-
-      const socket = socketIO(SOCKET_URL, {
-        transports: ["websocket"],
-        reconnectionAttempts: 10,
-        reconnectionDelay: 2000,
-      });
-      socketRef.current = socket;
-
-      socket.on("connect", () => {
-        if (cid)   socket.emit("client_join", String(cid));
-        if (jobId) socket.emit("job_room",    String(jobId));
-        socket.emit("get_artisan_count", { skill: job.service, lga: job.lga });
-      });
-
-      socket.on("online_artisan_count", (payload: any) => {
-        setOnlineArtisans(payload.count || 0);
-      });
-
-      socket.on("job_accepted", (payload: any) => {
-        clearAllTimers();
-        setOnlineArtisans(0);
-        const artisan = payload.artisan || payload;
-        setAcceptedArtisan({ ...artisan, job_id: jobId });
-      });
-
-      socket.on("job_completed", (payload: any) => {
-        setRatingJobId(payload.job_id || jobId);
-        setRatingArtisan({
-          id:        payload.artisan_id || acceptedArtisan?.id,
-          full_name: acceptedArtisan?.full_name || "Your Artisan",
-        });
-        setShowRating(true);
-        socket.disconnect();
-      });
-
-      socket.on("job_cancelled_by_artisan", (payload: any) => {
-        clearAllTimers();
-        setCancelledReason(payload.reason || "");
-        setJobCancelledByArtisan(true);
-        setAcceptedArtisan(null);
-        socket.disconnect();
-      });
-
-      socket.on("job_expired", () => {
-        clearAllTimers();
-        setJobExpired(true);
-        socket.disconnect();
-      });
-
-      setLoading(false);
-      setPosted(true);
-
-      fetchNearbyArtisans(String(jobId));
-      nearbyPollRef.current = setInterval(() => fetchNearbyArtisans(String(jobId)), 10000);
-
-      counterRef.current = setInterval(async () => {
-        try {
-          const r = await fetch(`${API}/jobs/status/${jobId}`);
-          const d = await r.json();
-          if (d.success && d.job?.notified_count !== undefined) setNotified(d.job.notified_count);
-          if (d.success && (d.job?.status === "cancelled" || d.job?.status === "expired")) {
-            clearAllTimers(); setJobExpired(true);
-          }
-        } catch {}
-      }, 5000);
-
-      let remaining = 600;
-      setCountdown(600);
-      countdownRef.current = setInterval(() => {
-        remaining--;
-        setCountdown(Math.max(0, remaining));
-        if (remaining <= 0) {
-          if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null; }
-        }
-      }, 1000);
-
-      expiryRef.current = setTimeout(() => { clearAllTimers(); setJobExpired(true); }, 600000);
-
+      startDiscovery(String(jobId));
+      return;
     } catch {
-      setError("Could not connect. Please check your internet and try again.");
-      setLoading(false);
+      failSearch("Could not connect. Please check your internet and try again.");
     }
   };
-
   const scheduleJob = async () => {
     setLoading(true);
     setError("");
@@ -896,6 +902,170 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   const handleSubmit = () => {
     if (job.frequency && job.frequency !== "one_time") scheduleJob();
     else postJob();
+  };
+
+    const discScopeRef = useRef<boolean | "all">(false);
+
+  const runDiscovery = async (scope: boolean | "all", isRefresh = false) => {
+    const jid = jobIdRef.current;
+    if (!jid) return;
+    discScopeRef.current = scope;
+    const before = new Set(disc.artisans.map((a: any) => a.id));
+    setDisc(d => ({ ...d, phase: scope ? "expanding" : "scanning", error: "" }));
+    try {
+      const q = scope === "all" ? "?expand=2" : scope ? "?expand=1" : "";
+      const r = await fetch(`${API}/jobs/${jid}/discover${q}`);
+      const d = await r.json();
+      if (!r.ok || !d.success) throw new Error("search failed");
+      const list = Array.isArray(d.artisans) ? d.artisans : [];
+      setDiscOffline(Array.isArray(d.offline_artisans) ? d.offline_artisans : []);
+      setDiscUpdated(new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
+      if (isRefresh) {
+        const fresh = list.filter((a: any) => !before.has(a.id)).length;
+        setDiscNote(fresh > 0 ? `${fresh} new ${fresh === 1 ? "professional" : "professionals"} online` : "No new professionals yet");
+      } else {
+        setDiscNote("");
+      }
+      if (list.length) setDisc({ phase: "results", artisans: list, areas: d.areas || [], expanded: !!scope, error: "" });
+      else setDisc({ phase: scope ? "support" : "empty", artisans: [], areas: d.areas || [], expanded: !!scope, error: "" });
+    } catch {
+      setDisc(d => ({ ...d, phase: "error", expanded: !!scope, error: "Could not search right now. Check your connection and try again." }));
+    }
+  };
+
+  const startDiscovery = (jid: string) => {
+    if (discStartedRef.current === jid) return;
+    discStartedRef.current = jid;
+    setLoading(false);
+    setDisc({ phase: "scanning", artisans: [], areas: [], expanded: false, error: "" });
+    runDiscovery(false);
+  };
+
+  const discChat = async (a: any) => {
+    if (discChatBusy) return;
+    setDiscChatBusy(a.id);
+    try {
+      const stored = await AsyncStorage.getItem(SESSION_KEY);
+      let token = stored ? JSON.parse(stored).token : null;
+      if (!token && job.phone) {
+        const ar = await fetch(`${API}/guest/access`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ phone: job.phone }) });
+        const ad = await ar.json();
+        token = ad.session_token || null;
+      }
+      if (!token) { Alert.alert("Please log in again"); setDiscChatBusy(null); return; }
+      const res = await fetch(`${API}/guest/conversations/direct`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ artisan_id: a.id }) });
+      const data = await res.json();
+      if (data.success && data.conversation) {
+        pushToChat(router, { public_id: data.conversation.public_id, job_id: data.conversation.job_id, artisan_name: a.full_name, profile_photo: a.profile_photo });
+      } else {
+        Alert.alert("Could not start chat", "Please try again.");
+      }
+    } catch {
+      Alert.alert("Could not start chat", "Check your connection and try again.");
+    }
+    setDiscChatBusy(null);
+  };
+
+    const resetDiscovery = () => {
+    if (jobIdRef.current) fetch(`${API}/jobs/cancel/${jobIdRef.current}`, { method: "POST" }).catch(() => {});
+    jobIdRef.current = null;
+    discStartedRef.current = null;
+    requestIdRef.current = `m_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    setDisc({ phase: "off", artisans: [], areas: [], expanded: false, error: "" });
+    setDiscOffline([]);
+    setDiscExpandedId(null);
+    setDiscUpdated("");
+    setDiscNote("");
+  };
+
+    const crToken = async () => {
+    const stored = await AsyncStorage.getItem(SESSION_KEY);
+    let token = stored ? JSON.parse(stored).token : null;
+    if (!token && job.phone) {
+      const ar = await fetch(`${API}/guest/access`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ phone: job.phone }) });
+      const ad = await ar.json();
+      token = ad.session_token || null;
+    }
+    return token;
+  };
+
+  const startChatRequest = async (a: any) => {
+   if (cr.phase === "waiting" || discChatBusy) return;
+    setDiscChatBusy(a.id);
+    try {
+      const token = await crToken();
+      if (!token) { setDiscChatBusy(null); Alert.alert("Please log in again"); return; }
+      const res = await fetch(`${API}/chat-requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ artisan_id: a.id, idem_key: `cr_${a.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, service: job.service, location: job.location, lga: job.lga }),
+      });
+      const d = await res.json().catch(() => ({}));
+      setDiscChatBusy(null);
+      if (res.status === 409 && d.code === "offline") { setCr({ phase: "offline", requestId: "", artisan: a }); return; }
+      if (!res.ok || !d.success) { Alert.alert("Could not send request", d.message || "Please try again."); return; }
+      if (d.mode === "direct") { discChat(a); return; }
+      crEndRef.current = Date.now() + Number(d.request.seconds_left) * 1000;
+      setCrLeft(Number(d.request.seconds_left));
+      setCr({ phase: "waiting", requestId: d.request.request_id, artisan: a });
+    } catch {
+      setDiscChatBusy(null);
+      Alert.alert("Could not send request", "Check your connection and try again.");
+    }
+  };
+
+  const cancelChatRequest = async () => {
+    const id = cr.requestId;
+    setCr({ phase: "idle", requestId: "", artisan: null });
+    try {
+      const token = await crToken();
+      if (token && id) await fetch(`${API}/chat-requests/${id}/cancel`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (cr.phase !== "waiting" || !cr.requestId) return;
+    let stopped = false;
+    const tick = setInterval(() => {
+      setCrLeft(Math.max(0, Math.ceil((crEndRef.current - Date.now()) / 1000)));
+    }, 500);
+    const poll = async () => {
+      try {
+        const token = await crToken();
+        if (!token || stopped) return;
+        const r = await fetch(`${API}/chat-requests/${cr.requestId}`, { headers: { Authorization: `Bearer ${token}` } });
+        const d = await r.json();
+        if (stopped || !d.success) return;
+        const st = d.request.status;
+        if (st === "pending") {
+          crEndRef.current = Date.now() + Number(d.request.seconds_left) * 1000;
+        } else if (st === "accepted") {
+          stopped = true;
+          const a = cr.artisan;
+          setCr({ phase: "idle", requestId: "", artisan: null });
+          discChat(a);
+        } else {
+          stopped = true;
+          setCr(p => ({ ...p, phase: st }));
+        }
+      } catch {}
+    };
+    const pollTimer = setInterval(poll, 2000);
+    poll();
+    return () => { stopped = true; clearInterval(tick); clearInterval(pollTimer); };
+  }, [cr.phase, cr.requestId]);
+
+  const goHomeFresh = () => {
+    resetDiscovery();
+    setStep(1);
+    goHome();
+  };
+
+  const searchOtherService = (name: string) => {
+    resetDiscovery();
+    setJob(prev => ({ ...prev, service: name }));
+    setDisc({ phase: "scanning", artisans: [], areas: [], expanded: false, error: "" });
+    postJob(name);
   };
 
   const handleCancelFindAnother = async (reason: string) => {
@@ -1256,6 +1426,281 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   }
 
   // ── SCANNING ──────────────────────────────────────────────────────────────
+  if (disc.phase !== "off") {
+    const photoOf = (p?: string | null) => (!p ? null : p.startsWith("http") ? p : `https://zuno.ng${p}`);
+    const openSupport = () => router.push({ pathname: "/support-chat", params: { phone: job.phone, location: job.lga ? `${job.location}, ${job.lga}` : job.location } });
+    const editRequest = () => {
+      resetDiscovery();
+      setStep(4);
+    };
+
+    const otherServices = (() => {
+      const hints = ["ac technician", "electrician", "plumber", "cleaner", "carpenter", "painter", "generator", "refrigerator", "mechanic", "tiler", "fumigation", "locksmith"];
+      const out: any[] = [];
+      for (const h of hints) {
+        const m = flatServices.find((sv: any) => normalizeCategory(sv.name).includes(h));
+        if (m && normalizeCategory(m.name) !== normalizeCategory(job.service) && !out.includes(m)) out.push(m);
+      }
+      return out.slice(0, 10);
+    })();
+
+    const topBar = (
+      <>
+        <View style={dz.top}>
+          <TouchableOpacity onPress={editRequest} style={s.backBtn}><Ionicons name="arrow-back" size={20} color="#fff" /></TouchableOpacity>
+          <Text style={s.topBarTitle}>Available Professionals</Text>
+          <View style={{ width: 36 }} />
+        </View>
+        <View style={dz.subBar}>
+          <TouchableOpacity style={dz.homePill} onPress={goHomeFresh} activeOpacity={0.85}>
+            <Ionicons name="home" size={16} color="#fff" />
+            <Text style={dz.homePillTxt}>Home</Text>
+          </TouchableOpacity>
+          <Text style={dz.updatedTxt} numberOfLines={1}>
+            {discUpdated ? `${discNote ? discNote + " · " : ""}Updated ${discUpdated}` : ""}
+          </Text>
+        </View>
+      </>
+    );
+
+    const refreshFab = (
+      <TouchableOpacity style={dz.fab} onPress={() => runDiscovery(disc.expanded, true)} activeOpacity={0.85}>
+        <Ionicons name="refresh" size={20} color="#fff" />
+        <Text style={dz.fabTxt}>Refresh</Text>
+      </TouchableOpacity>
+    );
+
+     const otherServicesBlock = otherServices.length > 0 ? (
+      <View style={dz.otherWrap}>
+        <Text style={dz.otherTitle}>Need another service in {job.lga || "your area"}?</Text>
+        <Text style={dz.otherSub}>Tap one to search for available professionals at the same location.</Text>
+        <View style={dz.chipRow}>
+          {otherServices.map((sv: any) => (
+            <TouchableOpacity key={sv.name} style={dz.chip} onPress={() => searchOtherService(sv.name)} activeOpacity={0.85}>
+              <Text style={dz.chipTxt}>{sv.emoji ? `${sv.emoji} ` : ""}{sv.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </View>
+    ) : null;
+
+        const wideBlock = discScopeRef.current !== "all" ? (
+      <View style={dz.wideWrap}>
+        <Text style={dz.otherTitle}>Want to search further?</Text>
+        <Text style={dz.otherSub}>
+          See every available {job.service} across all of Lagos, nearest first. This includes artisans who have not set their area.
+        </Text>
+        <TouchableOpacity style={dz.btnOutline} onPress={() => runDiscovery("all")} activeOpacity={0.85}>
+          <Text style={dz.btnOutlineTxt}>🌍 Search all of Lagos</Text>
+        </TouchableOpacity>
+      </View>
+    ) : null;
+
+    const otherBlock = (
+      <View>
+        {wideBlock}
+        {otherServicesBlock}
+      </View>
+    );
+
+        if (cr.phase !== "idle") {
+      const fullName = cr.artisan?.full_name || "the artisan";
+      const nm = fullName.split(" ")[0];
+      const mm = String(Math.floor(crLeft / 60)).padStart(2, "0");
+      const ss = String(crLeft % 60).padStart(2, "0");
+      const backToList = () => setCr({ phase: "idle", requestId: "", artisan: null });
+
+      if (cr.phase === "waiting") return (
+        <View style={[s.root, dz.center]}>
+          <StatusBar barStyle="light-content" />
+          <View style={dz.ring}><Text style={{ color: "#fff", fontSize: 34, fontWeight: "900" }}>{mm}:{ss}</Text></View>
+          <Text style={dz.title}>Connecting to {nm}</Text>
+          <Text style={dz.sub}>Request sent to {fullName}. Waiting for them to accept your chat request.</Text>
+          <View style={{ alignSelf: "stretch", height: 6, borderRadius: 3, backgroundColor: "#222", overflow: "hidden", marginBottom: 20 }}>
+            <View style={{ height: 6, width: `${Math.min(100, (crLeft / 60) * 100)}%`, backgroundColor: "#f97316" }} />
+          </View>
+          <TouchableOpacity style={dz.btnOutline} onPress={cancelChatRequest} activeOpacity={0.85}>
+            <Text style={dz.btnOutlineTxt}>Cancel Request</Text>
+          </TouchableOpacity>
+        </View>
+      );
+
+      const copy: Record<string, { t: string; m: string }> = {
+        rejected:  { t: "Request declined", m: "This artisan is unavailable for your request right now. Please select another artisan or try again later." },
+        expired:   { t: "Unable to connect", m: "This artisan did not accept your chat request in time. You can try again or choose another artisan." },
+        cancelled: { t: "Request cancelled", m: "Your chat request was cancelled." },
+        offline:   { t: "Artisan is offline", m: "This artisan went offline. Please choose another artisan." },
+      };
+      const c = copy[cr.phase] || copy.expired;
+      return (
+        <View style={[s.root, dz.center]}>
+          <StatusBar barStyle="light-content" />
+          <Ionicons name="chatbubble-ellipses-outline" size={52} color="#f97316" />
+          <Text style={[dz.title, { marginTop: 14 }]}>{c.t}</Text>
+          <Text style={dz.sub}>{c.m}</Text>
+          {cr.phase !== "offline" && (
+            <TouchableOpacity style={dz.btn} onPress={() => startChatRequest(cr.artisan)} activeOpacity={0.85}>
+              <Text style={dz.btnTxt}>Try Again</Text>
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity style={dz.btnOutline} onPress={backToList} activeOpacity={0.85}>
+            <Text style={dz.btnOutlineTxt}>Back to Artisans</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+
+    if (disc.phase === "scanning" || disc.phase === "expanding") return (
+      <View style={[s.root, dz.center]}>
+        <StatusBar barStyle="light-content" />
+        <View style={dz.ring}><ActivityIndicator size="large" color="#f97316" /></View>
+         <Text style={dz.title}>{disc.phase === "expanding" ? (discScopeRef.current === "all" ? "Searching all of Lagos" : "Searching nearby areas") : "Finding available professionals"}</Text>
+                <Text style={dz.sub}>{disc.phase === "expanding" ? (discScopeRef.current === "all" ? `Looking for ${job.service} everywhere in Lagos.` : `Looking beyond ${job.lga} for ${job.service}.`) : `Searching ${job.lga} for ${job.service}.`}</Text>
+      </View>
+    );
+
+    if (disc.phase === "error") return (
+      <View style={[s.root, dz.center]}>
+        <StatusBar barStyle="light-content" />
+        <Ionicons name="cloud-offline-outline" size={48} color="#f97316" />
+        <Text style={[dz.title, { marginTop: 14 }]}>Search interrupted</Text>
+        <Text style={dz.sub}>{disc.error}</Text>
+        <TouchableOpacity style={dz.btn} onPress={() => (jobIdRef.current ? runDiscovery(disc.expanded) : searchOtherService(job.service))} activeOpacity={0.85}><Text style={dz.btnTxt}>Try Again</Text></TouchableOpacity>
+        <TouchableOpacity style={dz.btnOutline} onPress={editRequest} activeOpacity={0.85}><Text style={dz.btnOutlineTxt}>Edit Request</Text></TouchableOpacity>
+        <TouchableOpacity style={{ paddingVertical: 16 }} onPress={goHomeFresh}><Text style={{ color: "#777", fontSize: 14 }}>Home</Text></TouchableOpacity>
+      </View>
+    );
+
+    if ((disc.phase === "empty" || disc.phase === "support") && discOffline.length > 0) return (
+      <View style={s.root}>
+        <StatusBar barStyle="light-content" />
+        {topBar}
+        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 110 }} showsVerticalScrollIndicator={false}>
+          <Text style={[dz.title, { textAlign: "left", marginTop: 6 }]}>No one is online right now</Text>
+          <Text style={[dz.sub, { textAlign: "left", marginBottom: 12 }]}>
+            You can still message these artisans. They will reply when they are back online.
+          </Text>
+          {disc.phase === "empty" && (
+            <TouchableOpacity style={dz.btn} onPress={() => runDiscovery(true)} activeOpacity={0.85}><Text style={dz.btnTxt}>Expand Search Area</Text></TouchableOpacity>
+          )}
+          <TouchableOpacity style={dz.btnOutline} onPress={openSupport} activeOpacity={0.85}><Text style={dz.btnOutlineTxt}>Chat with Zuno Support</Text></TouchableOpacity>
+
+          <Text style={dz.offlineHead}>OFFLINE ARTISANS</Text>
+          <Text style={dz.offlineSub}>These artisans are offline at the moment.</Text>
+
+          {discOffline.map((a: any) => {
+            const uri = photoOf(a.profile_photo);
+            const rating = a.rating && parseFloat(a.rating) > 0 ? parseFloat(a.rating).toFixed(1) : null;
+            return (
+              <View key={a.id} style={dz.card}>
+                <View style={dz.cardTop}>
+                  {uri ? <Image source={{ uri }} style={[dz.avatar, { opacity: 0.6 }]} /> : <View style={[dz.avatar, dz.avatarFb]}><Ionicons name="person" size={20} color="#fff" /></View>}
+                  <View style={{ flex: 1 }}>
+                    <View style={dz.nameRow}>
+                      <Text style={dz.name} numberOfLines={1}>{a.full_name}</Text>
+                      <View style={dz.offDot} />
+                    </View>
+                    <Text style={dz.trade}>{a.category}</Text>
+                    <Text style={dz.meta}>
+                      {rating ? `⭐ ${rating}${a.total_reviews ? ` (${a.total_reviews})` : ""}   ` : ""}{a.lga ? `📍 ${a.lga}` : ""}
+                    </Text>
+                    <View style={dz.offlineBadge}><Text style={dz.offlineBadgeTxt}>OFFLINE</Text></View>
+                  </View>
+                </View>
+                <View style={dz.btnRow}>
+                  <TouchableOpacity style={[dz.btnPrimary, discChatBusy === a.id && { opacity: 0.6 }]}onPress={() => discChat(a)} disabled={!!discChatBusy} activeOpacity={0.85}>
+                    {discChatBusy === a.id ? <ActivityIndicator color="#fff" size="small" /> : <Text style={dz.btnPrimaryTxt}>💬 Leave a Message</Text>}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            );
+          })}
+          {otherBlock}
+          <TouchableOpacity style={{ paddingVertical: 16, alignItems: "center" }} onPress={editRequest}>
+            <Text style={{ color: "#777", fontSize: 14 }}>Edit Request</Text>
+          </TouchableOpacity>
+        </ScrollView>
+        {refreshFab}
+      </View>
+    );
+
+    if (disc.phase === "empty" || disc.phase === "support") return (
+      <View style={s.root}>
+        <StatusBar barStyle="light-content" />
+        {topBar}
+        <ScrollView contentContainerStyle={[dz.center, { flexGrow: 1, paddingBottom: 110 }]} showsVerticalScrollIndicator={false}>
+          <Ionicons name={disc.phase === "empty" ? "location-outline" : "headset-outline"} size={52} color="#f97316" />
+          <Text style={[dz.title, { marginTop: 14 }]}>
+            {disc.phase === "empty" ? "No available professionals found in your selected area yet." : "We couldn't find an available professional in nearby areas."}
+          </Text>
+          <Text style={dz.sub}>
+            {disc.phase === "empty" ? "You can search nearby areas for the same service." : "Our support team can help you find another option."}
+          </Text>
+          {disc.phase === "empty" && (
+            <TouchableOpacity style={dz.btn} onPress={() => runDiscovery(true)} activeOpacity={0.85}><Text style={dz.btnTxt}>Expand Search Area</Text></TouchableOpacity>
+          )}
+          <TouchableOpacity style={disc.phase === "support" ? dz.btn : dz.btnOutline} onPress={openSupport} activeOpacity={0.85}>
+            <Text style={disc.phase === "support" ? dz.btnTxt : dz.btnOutlineTxt}>Chat with Zuno Support</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={{ paddingVertical: 16 }} onPress={editRequest}><Text style={{ color: "#777", fontSize: 14 }}>Edit Request</Text></TouchableOpacity>
+          <View style={{ alignSelf: "stretch" }}>{otherBlock}</View>
+        </ScrollView>
+        {refreshFab}
+      </View>
+    );
+
+    return (
+      <View style={s.root}>
+        <StatusBar barStyle="light-content" />
+        {topBar}
+        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 110 }} showsVerticalScrollIndicator={false}>
+          <Text style={dz.count}>{disc.artisans.length} available {disc.artisans.length === 1 ? "professional" : "professionals"}</Text>
+          {disc.expanded && !!disc.areas.length && <Text style={dz.covered}>Areas covered: {disc.areas.join(", ")}</Text>}
+          {disc.artisans.map((a: any) => {
+            const uri = photoOf(a.profile_photo);
+            const rating = a.rating && parseFloat(a.rating) > 0 ? parseFloat(a.rating).toFixed(1) : null;
+            const open = discExpandedId === a.id;
+            return (
+              <View key={a.id} style={dz.card}>
+                <View style={dz.cardTop}>
+                  {uri ? <Image source={{ uri }} style={dz.avatar} /> : <View style={[dz.avatar, dz.avatarFb]}><Ionicons name="person" size={20} color="#fff" /></View>}
+                  <View style={{ flex: 1 }}>
+                    <View style={dz.nameRow}>
+                      <Text style={dz.name} numberOfLines={1}>{a.full_name}</Text>
+                      {a.is_available === 1 && <View style={dz.dot} />}
+                    </View>
+                    <Text style={dz.trade}>{a.category}</Text>
+                    <Text style={dz.meta}>
+                      {rating ? `⭐ ${rating}${a.total_reviews ? ` (${a.total_reviews})` : ""}   ` : ""}{a.lga ? `📍 ${a.lga}` : ""}{a.distance_km != null ? `   ${Number(a.distance_km).toFixed(1)} km away` : ""}
+                    </Text>
+                  </View>
+                </View>
+                {open && (
+                  <Text style={dz.more}>
+                    {a.is_verified ? "✅ Verified artisan\n" : ""}{a.jobs_completed ? `🔧 ${a.jobs_completed} jobs completed\n` : ""}{a.is_available === 1 ? "🟢 Online now" : "⚪ Currently offline"}
+                  </Text>
+                )}
+                <View style={dz.btnRow}>
+                  <TouchableOpacity style={dz.btnSecondary} onPress={() => setDiscExpandedId(open ? null : a.id)} activeOpacity={0.8}>
+                    <Text style={dz.btnSecondaryTxt}>{open ? "Hide" : "View Profile"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={[dz.btnPrimary, discChatBusy === a.id && { opacity: 0.6 }]} onPress={() => startChatRequest(a)} disabled={!!discChatBusy} activeOpacity={0.85}>
+                    {discChatBusy === a.id ? <ActivityIndicator color="#fff" size="small" /> : <Text style={dz.btnPrimaryTxt}>💬 Chat Now</Text>}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            );
+          })}
+          <TouchableOpacity style={{ paddingVertical: 16, alignItems: "center" }} onPress={openSupport}>
+            <Text style={{ color: "#f97316", fontSize: 14, fontWeight: "700" }}>Need help? Chat with Zuno Support</Text>
+          </TouchableOpacity>
+          {otherBlock}
+        </ScrollView>
+        {refreshFab}
+      </View>
+    );
+  }
+
   if (posted) return (
     <View style={s.root}>
       <StatusBar barStyle="light-content" />
@@ -1389,7 +1834,13 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
         ))}
       </View>
 
-      <ScrollView ref={svcScrollRef} showsVerticalScrollIndicator={false} contentContainerStyle={s.content}>
+      <View style={{ flex: 1, paddingBottom: kbH }}>
+      <ScrollView
+        ref={svcScrollRef}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={[s.content, { paddingBottom: 120 }]}
+      >
 
         {/* ── STEP 1 ── */}
         {step === 1 && (
@@ -1655,13 +2106,62 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
               <Text style={s.backLinkTxt}>← Edit Schedule</Text>
             </TouchableOpacity>
           </>
-        )}
+          )}
       </ScrollView>
+      </View>
     </View>
   );
 }
 
-// ─── Payment Safety Styles ────────────────────────────────────────────────────
+// ─── Payment Safety Styles
+
+const dz = StyleSheet.create({
+  center:          { alignItems: "center", justifyContent: "center", padding: 28 },
+  ring:            { width: 120, height: 120, borderRadius: 60, borderWidth: 3, borderColor: "#f97316", alignItems: "center", justifyContent: "center", backgroundColor: "rgba(249,115,22,0.06)", marginBottom: 24 },
+  title:           { color: "#fff", fontSize: 20, fontWeight: "900", textAlign: "center", marginBottom: 8 },
+  sub:             { color: "#888", fontSize: 14, textAlign: "center", lineHeight: 21, marginBottom: 20 },
+  btn:             { alignSelf: "stretch", backgroundColor: "#f97316", borderRadius: 14, paddingVertical: 16, alignItems: "center", marginTop: 10 },
+  btnTxt:          { color: "#fff", fontWeight: "900", fontSize: 16 },
+  btnOutline:      { alignSelf: "stretch", borderWidth: 1.5, borderColor: "#f97316", borderRadius: 14, paddingVertical: 15, alignItems: "center", marginTop: 10 },
+  btnOutlineTxt:   { color: "#f97316", fontWeight: "800", fontSize: 15 },
+  top:             { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 16, paddingTop: 50, paddingBottom: 12, borderBottomWidth: 1, borderBottomColor: "#1a1a1a" },
+  count:           { color: "#fff", fontSize: 18, fontWeight: "900", marginBottom: 6 },
+  covered:         { color: "#f97316", fontSize: 12, marginBottom: 10 },
+  card:            { backgroundColor: "#141414", borderWidth: 1, borderColor: "#242424", borderRadius: 16, padding: 14, marginTop: 10 },
+  cardTop:         { flexDirection: "row", gap: 12 },
+  avatar:          { width: 52, height: 52, borderRadius: 26 },
+  avatarFb:        { backgroundColor: "#333", alignItems: "center", justifyContent: "center" },
+  nameRow:         { flexDirection: "row", alignItems: "center", gap: 6 },
+  name:            { color: "#fff", fontWeight: "800", fontSize: 15, flexShrink: 1 },
+  dot:             { width: 9, height: 9, borderRadius: 5, backgroundColor: "#22c55e" },
+  trade:           { color: "#f97316", fontSize: 12, fontWeight: "600", marginTop: 1 },
+  meta:            { color: "#999", fontSize: 12, marginTop: 3 },
+  more:            { color: "#aaa", fontSize: 12.5, lineHeight: 19, marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: "#232323" },
+  btnRow:          { flexDirection: "row", gap: 10, marginTop: 12 },
+  btnSecondary:    { flex: 1, borderWidth: 1, borderColor: "#333", borderRadius: 12, paddingVertical: 12, alignItems: "center" },
+  btnSecondaryTxt: { color: "#ccc", fontWeight: "700", fontSize: 13 },
+  btnPrimary:      { flex: 1, backgroundColor: "#f97316", borderRadius: 12, paddingVertical: 12, alignItems: "center", justifyContent: "center" },
+  btnPrimaryTxt:   { color: "#fff", fontWeight: "800", fontSize: 13 },
+  offDot:          { width: 9, height: 9, borderRadius: 5, backgroundColor: "#666" },
+  offlineHead:     { color: "#fff", fontSize: 18, fontWeight: "900", textDecorationLine: "underline", letterSpacing: 1, marginTop: 22 },
+  offlineSub:      { color: "#888", fontSize: 13, marginTop: 4, marginBottom: 4 },
+  offlineBadge:    { alignSelf: "flex-start", backgroundColor: "rgba(120,120,120,0.2)", borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3, marginTop: 6, borderWidth: 1, borderColor: "#555" },
+  offlineBadgeTxt: { color: "#bbb", fontSize: 11, fontWeight: "900", letterSpacing: 1 },
+  subBar:          { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 16, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: "#1a1a1a" },
+  homePill:        { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: "#f97316", borderRadius: 20, paddingHorizontal: 14, paddingVertical: 8 },
+  homePillTxt:     { color: "#fff", fontWeight: "800", fontSize: 14 },
+  updatedTxt:      { color: "#888", fontSize: 12, flexShrink: 1, marginLeft: 12 },
+  fab:             { position: "absolute", right: 16, bottom: 24, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: "#f97316", borderRadius: 30, paddingHorizontal: 20, paddingVertical: 15, elevation: 10, shadowColor: "#f97316", shadowOpacity: 0.4, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } },
+  fabTxt:          { color: "#fff", fontWeight: "900", fontSize: 15 },
+  otherWrap:       { marginTop: 22, paddingTop: 18, borderTopWidth: 1, borderTopColor: "#222" },
+    wideWrap:        { marginTop: 22, paddingTop: 18, borderTopWidth: 1, borderTopColor: "#222" },
+  otherTitle:      { color: "#fff", fontSize: 16, fontWeight: "900" },
+  otherSub:        { color: "#888", fontSize: 13, marginTop: 4, marginBottom: 12, lineHeight: 19 },
+  chipRow:         { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  chip:            { backgroundColor: "#141414", borderWidth: 1, borderColor: "#333", borderRadius: 22, paddingHorizontal: 14, paddingVertical: 10 },
+  chipTxt:         { color: "#fff", fontSize: 13.5, fontWeight: "700" },
+});
+
 const ps = StyleSheet.create({
   overlay:     { flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,0.75)" },
   sheet:       { backgroundColor: "#111", borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 24, paddingBottom: 40, maxHeight: "90%" },

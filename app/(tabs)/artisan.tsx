@@ -18,6 +18,7 @@ import {
   View
 } from "react-native";
 import ArtisanDashboard from "../../screens/ArtisanDashboard";
+import ForgotPasswordFlow from "../../screens/ForgotPasswordFlow";
 import { iconEmoji, useZunoCatalog } from "../../screens/useZunoCatalog";
 import { useAuth } from "../../services/context";
 
@@ -103,6 +104,7 @@ export default function ArtisanScreen() {
   const [workPhotos,    setWorkPhotos]    = useState<any[]>([]);
   const [showRegPassword,   setShowRegPassword]   = useState(false);
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [showForgot,        setShowForgot]        = useState(false);
 
   if (artisanToken) {
     return <ArtisanDashboard artisan={artisanData} token={artisanToken} />;
@@ -339,6 +341,7 @@ export default function ArtisanScreen() {
   return (
     <View style={s.root}>
       <StatusBar barStyle="light-content" />
+      <ForgotPasswordFlow visible={showForgot} onClose={() => setShowForgot(false)} />
       <SkillPickerModal visible={showSkill} categories={zunoCategories} onSelect={(v: string) => setForm({ ...form, skill: v })} onClose={() => setShowSkill(false)} />
       <PickerModal visible={showLga}   items={zunoCities}   onSelect={(v: string) => setForm({ ...form, lga: v })}   onClose={() => setShowLga(false)} />
       <KeyboardAvoidingView
@@ -571,6 +574,9 @@ export default function ArtisanScreen() {
                   </TouchableOpacity>
                 </View>
                 {!!message && <Text style={[s.msg, { color: msgOk ? "#22c55e" : "#ef4444" }]}>{message}</Text>}
+                <TouchableOpacity onPress={() => setShowForgot(true)} style={{ alignSelf: "flex-end", paddingVertical: 8, marginBottom: 4 }}>
+                  <Text style={{ color: "#FF6B00", fontWeight: "700", fontSize: 14 }}>Forgot password?</Text>
+                </TouchableOpacity>
                 <TouchableOpacity style={s.btnOrange} onPress={handleLogin} disabled={loading} activeOpacity={0.85}>
                   {loading ? <ActivityIndicator color="#fff" /> : <Text style={s.btnTxt}>Login to Dashboard →</Text>}
                 </TouchableOpacity>

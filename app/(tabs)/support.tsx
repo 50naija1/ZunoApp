@@ -1,19 +1,23 @@
 import { Ionicons } from "@expo/vector-icons";
-import { useEffect, useRef, useState } from "react";
+import { AudioModule, RecordingPresets, useAudioPlayer, useAudioPlayerStatus, useAudioRecorder } from "expo-audio";
+import * as ImagePicker from "expo-image-picker";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-    ActivityIndicator,
-    Alert,
-    KeyboardAvoidingView,
-    Linking,
-    Modal,
-    Platform,
-    ScrollView,
-    StatusBar,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View,
+  ActivityIndicator,
+  Alert,
+  Image,
+  KeyboardAvoidingView,
+  Linking,
+  Modal,
+  Platform,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "../../services/context";
@@ -23,6 +27,51 @@ const WS_URL = "https://zuno.ng";
 
 function fmtTime(d: Date): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function fmtSecs(n: number): string {
+  const s2 = Math.max(0, Math.floor(n));
+  return Math.floor(s2 / 60) + ":" + String(s2 % 60).padStart(2, "0");
+}
+
+// Voice note player inside a bubble (play / pause + progress)
+function VoiceBubble({ url, isMe, body }: { url: string; isMe: boolean; body: string }) {
+  const player = useAudioPlayer({ uri: url });
+  const status = useAudioPlayerStatus(player);
+  const total = status.duration || 0;
+  const cur = status.currentTime || 0;
+  const fromBody = (body.match(/\((\d+:\d{2})\)/) || [])[1];
+
+  useEffect(() => {
+    if (status.didJustFinish) player.seekTo(0);
+  }, [status.didJustFinish]);
+
+  const toggle = () => {
+    if (status.playing) player.pause();
+    else player.play();
+  };
+
+  const pct = total > 0 ? Math.min(1, cur / total) : 0;
+  const label = status.playing || cur > 0
+    ? fmtSecs(cur)
+    : total > 0 ? fmtSecs(total) : fromBody || "Voice";
+
+  return (
+    <View style={s.vRow}>
+      <TouchableOpacity
+        onPress={toggle}
+        activeOpacity={0.8}
+        style={[s.vPlay, isMe && { backgroundColor: "rgba(255,255,255,0.25)" }]}>
+        <Ionicons name={status.playing ? "pause" : "play"} size={18} color="#fff" />
+      </TouchableOpacity>
+      <View style={{ flex: 1 }}>
+        <View style={[s.vTrack, isMe && { backgroundColor: "rgba(255,255,255,0.3)" }]}>
+          <View style={[s.vFill, { width: `${pct * 100}%` as any }, isMe && { backgroundColor: "#fff" }]} />
+        </View>
+        <Text style={[s.vTime, isMe && { color: "rgba(255,255,255,0.8)" }]}>{label}</Text>
+      </View>
+    </View>
+  );
 }
 
 // ─── Customer Support Popup ───────────────────────────────────────────────────
@@ -187,6 +236,28 @@ export default function SupportScreen() {
   const socketRef   = useRef<any>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // Live status of Zuno Support: "Online" when support has this chat open,
+  // "typing..." while support is typing.
+  const [adminPresence, setAdminPresence] = useState<"typing" | "online" | null>(null);
+  const typedAt  = useRef(0);
+  const lastPing = useRef(0);
+  const textRef  = useRef("");
+
+  // Photos, videos and voice notes
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const [isRecording,    setIsRecording]    = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [attachOpen,     setAttachOpen]     = useState(false);
+  const [viewerUrl,      setViewerUrl]      = useState<string | null>(null);
+  const [recSecs,        setRecSecs]        = useState(0);
+  const recordStart = useRef(0);
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const iv = setInterval(() => setRecSecs(Math.floor((Date.now() - recordStart.current) / 1000)), 500);
+    return () => clearInterval(iv);
+  }, [isRecording]);
+
   const WELCOME = {
     id: "welcome", sender: "Zuno Support",
     text: "👋 Welcome to Zuno Support! How can we help you today?",
@@ -195,7 +266,7 @@ export default function SupportScreen() {
 
   const loadHistory = async () => {
     try {
-      const res  = await fetch(`${API}/artisan/support/messages`, {
+      const res  = await fetch(`${API}/artisan/support/chat`, {
         headers: { Authorization: `Bearer ${artisanToken}` },
       });
       const data = await res.json();
@@ -236,6 +307,9 @@ export default function SupportScreen() {
             text: msg.message,
             time: fmtTime(new Date(msg.created_at || Date.now())),
             isMe: false,
+            message_type: msg.message_type || "text",
+            media_url: msg.media_url || null,
+            duration_secs: msg.duration_secs || null,
           }];
         });
         setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
@@ -256,6 +330,41 @@ export default function SupportScreen() {
       if (intervalRef.current) clearInterval(intervalRef.current);
     };
   }, []);
+
+  useEffect(() => { textRef.current = text; }, [text]);
+
+  // Tell the server this artisan is in the chat (and whether they are typing),
+  // and read whether Zuno Support is online or typing.
+  const pingPresence = useCallback(async () => {
+    if (!artisanToken) return;
+    lastPing.current = Date.now();
+    const typing = Date.now() - typedAt.current < 4000 && textRef.current.trim().length > 0;
+    try {
+      const res  = await fetch(`${API}/artisan/support/presence`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
+        body: JSON.stringify({ typing }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setAdminPresence(data.typing ? "typing" : data.online ? "online" : null);
+      }
+    } catch {}
+  }, [artisanToken]);
+
+  // Runs only while this screen is the one on display. Leaving the tab stops it,
+  // so the artisan does not look "online in the chat" while on another tab.
+  useFocusEffect(
+    useCallback(() => {
+      if (!artisanToken) return;
+      pingPresence();
+      const iv = setInterval(pingPresence, 2500);
+      return () => {
+        clearInterval(iv);
+        setAdminPresence(null);
+      };
+    }, [artisanToken, pingPresence])
+  );
 
   // ── CUSTOMER screen ───────────────────────────────────────────────────────
   if (!artisanToken) {
@@ -355,7 +464,7 @@ export default function SupportScreen() {
     );
   }
 
-  // ── ARTISAN — full live chat (UNCHANGED) ──────────────────────────────────
+  // ── ARTISAN — full live chat ──────────────────────────────────────────────
   const sendMessage = async () => {
     if (!text.trim() || sending) return;
     const tempId = `temp_${Date.now()}`;
@@ -425,6 +534,87 @@ export default function SupportScreen() {
     ]);
   };
 
+  // ── Photos, videos and voice notes ────────────────────────────────────────
+  const uploadMedia = async (file: { uri: string; type: string; name: string }, durationSecs = 0) => {
+    setUploadingMedia(true);
+    try {
+      const fd = new FormData();
+      fd.append("duration_secs", String(durationSecs));
+      fd.append("media", file as any);
+      const res = await fetch(`${API}/artisan/support/send-media`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${artisanToken}` },
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.message) {
+        setMessages(prev => [...prev, { ...data.message, delivered: true }]);
+        setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
+      } else {
+        Alert.alert("Not sent", data.message || `Error ${res.status}. Photos and videos must be under 20 MB.`);
+      }
+    } catch {
+      Alert.alert("Not sent", "Network error. Check your connection and try again.");
+    }
+    setUploadingMedia(false);
+  };
+
+  const pickMedia = async (camera: boolean) => {
+    setAttachOpen(false);
+    await new Promise(r => setTimeout(r, 250));
+    try {
+      const perm = camera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert("Permission needed", camera ? "Allow camera access in your phone settings." : "Allow photo access in your phone settings.");
+        return;
+      }
+      const opts: ImagePicker.ImagePickerOptions = { mediaTypes: ["images", "videos"], quality: 0.8, videoMaxDuration: 120 };
+      const result = camera ? await ImagePicker.launchCameraAsync(opts) : await ImagePicker.launchImageLibraryAsync(opts);
+      if (result.canceled || !result.assets || !result.assets.length) return;
+      const a = result.assets[0];
+      const isVideo = a.type === "video";
+      const mime = a.mimeType || (isVideo ? "video/mp4" : "image/jpeg");
+      const ext = (mime.split("/")[1] || (isVideo ? "mp4" : "jpg")).replace("quicktime", "mov");
+      await uploadMedia({ uri: a.uri, type: mime, name: a.fileName || `${isVideo ? "video" : "photo"}_${Date.now()}.${ext}` });
+    } catch {
+      Alert.alert("Could not open", "Please try again.");
+    }
+  };
+
+  const startRecording = async () => {
+    try {
+      const st = await AudioModule.requestRecordingPermissionsAsync();
+      if (!st.granted) {
+        Alert.alert("Microphone permission needed", "Allow microphone access in your phone settings.");
+        return;
+      }
+      await audioRecorder.prepareToRecordAsync();
+      audioRecorder.record();
+      recordStart.current = Date.now();
+      setRecSecs(0);
+      setIsRecording(true);
+    } catch {
+      Alert.alert("Recording error", "Could not start recording. Please try again.");
+    }
+  };
+
+  const stopRecording = async (sendIt: boolean) => {
+    if (!isRecording) return;
+    setIsRecording(false);
+    const secs = Math.round((Date.now() - recordStart.current) / 1000);
+    try { await audioRecorder.stop(); } catch {}
+    if (!sendIt || secs < 1) return;
+    await new Promise(r => setTimeout(r, 300));
+    const uri = audioRecorder.uri;
+    if (!uri) {
+      Alert.alert("Recording error", "Could not save the recording.");
+      return;
+    }
+    await uploadMedia({ uri, type: "audio/m4a", name: `voice_${Date.now()}.m4a` }, secs);
+  };
+
   return (
     <KeyboardAvoidingView style={s.container} behavior={Platform.OS === "ios" ? "padding" : "height"}>
       <StatusBar barStyle="light-content" backgroundColor="#111" />
@@ -434,8 +624,16 @@ export default function SupportScreen() {
           <View>
             <Text style={s.headerTitle}>Zuno Support</Text>
             <View style={s.statusRow}>
-              <View style={[s.statusDot, connected ? s.dotOnline : s.dotOffline]} />
-              <Text style={s.statusText}>{connected ? "Online" : "Connecting..."}</Text>
+              <View style={[s.statusDot, adminPresence ? s.dotOnline : s.dotOffline]} />
+              <Text style={[s.statusText, adminPresence ? s.statusTextLive : null]}>
+                {adminPresence === "typing"
+                  ? "typing..."
+                  : adminPresence === "online"
+                  ? "Online"
+                  : connected
+                  ? "Support team"
+                  : "Connecting..."}
+              </Text>
             </View>
           </View>
         </View>
@@ -466,12 +664,32 @@ export default function SupportScreen() {
               )}
               <TouchableOpacity
                 style={[s.bubble, msg.isMe ? s.bubbleMe : s.bubbleThem]}
+                onPress={() => {
+                  if (msg.message_type === "image" && msg.media_url) setViewerUrl(WS_URL + msg.media_url);
+                  else if (msg.message_type === "video" && msg.media_url) Linking.openURL(WS_URL + msg.media_url).catch(() => {});
+                }}
                 onLongPress={() => deleteMessage(msg.id)}
                 activeOpacity={0.9}>
                 {!msg.isMe && <Text style={s.bubbleSender}>{msg.sender || "Zuno Support"}</Text>}
-                <Text style={[s.bubbleText, msg.isMe && s.bubbleTextMe]}>
-                  {msg.text || msg.message || ""}
-                </Text>
+                {msg.message_type === "voice" && msg.media_url ? (
+                  <VoiceBubble url={WS_URL + msg.media_url} isMe={!!msg.isMe} body={msg.text || ""} />
+                ) : msg.message_type === "image" && msg.media_url ? (
+                  <Image source={{ uri: WS_URL + msg.media_url }} style={s.photo} resizeMode="cover" />
+                ) : msg.message_type === "video" && msg.media_url ? (
+                  <View style={s.videoCard}>
+                    <View style={[s.vPlay, msg.isMe && { backgroundColor: "rgba(255,255,255,0.25)" }]}>
+                      <Ionicons name="play" size={18} color="#fff" />
+                    </View>
+                    <View>
+                      <Text style={[s.bubbleText, msg.isMe && s.bubbleTextMe, { fontWeight: "700" }]}>Video</Text>
+                      <Text style={[s.vTime, msg.isMe && { color: "rgba(255,255,255,0.8)" }]}>Tap to play</Text>
+                    </View>
+                  </View>
+                ) : (
+                  <Text style={[s.bubbleText, msg.isMe && s.bubbleTextMe]}>
+                    {msg.text || msg.message || ""}
+                  </Text>
+                )}
                 <View style={s.bubbleMeta}>
                   <Text style={[s.bubbleTime, msg.isMe && s.bubbleTimeMe]}>{msg.time || ""}</Text>
                   {msg.isMe && (
@@ -495,26 +713,100 @@ export default function SupportScreen() {
       <View style={s.noticeBanner}>
         <Text style={s.noticeText}>⚠️ Responses within a few hours. Long-press bubble to delete.</Text>
       </View>
+      {isRecording && (
+        <View style={s.recBar}>
+          <View style={s.recDot} />
+          <Text style={s.recTxt}>Recording {fmtSecs(recSecs)}</Text>
+          <TouchableOpacity onPress={() => stopRecording(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <Ionicons name="close-circle" size={28} color="#ef4444" />
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => stopRecording(true)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <Ionicons name="checkmark-circle" size={28} color="#22c55e" />
+          </TouchableOpacity>
+        </View>
+      )}
       <View style={s.inputBar}>
+        <TouchableOpacity
+          style={s.attachBtn}
+          onPress={() => setAttachOpen(true)}
+          disabled={uploadingMedia || isRecording}
+          activeOpacity={0.7}>
+          {uploadingMedia
+            ? <ActivityIndicator color="#f97316" size="small" />
+            : <Ionicons name="attach" size={26} color={isRecording ? "#555" : "#aaa"} />
+          }
+        </TouchableOpacity>
         <TextInput
           style={s.input}
           placeholder="Type a message..."
           placeholderTextColor="#888"
           value={text}
-          onChangeText={setText}
+          onChangeText={(v) => {
+            setText(v);
+            textRef.current = v;
+            typedAt.current = Date.now();
+            if (Date.now() - lastPing.current > 1500) pingPresence();
+          }}
           multiline
           maxLength={500}
         />
-        <TouchableOpacity
-          style={[s.sendBtn, (!text.trim() || sending) && s.sendBtnOff]}
-          onPress={sendMessage}
-          disabled={!text.trim() || sending}>
-          {sending
-            ? <ActivityIndicator color="#fff" size="small" />
-            : <Text style={s.sendBtnText}>➤</Text>
-          }
-        </TouchableOpacity>
+        {!text.trim() ? (
+          <TouchableOpacity
+            style={[s.micBtn, (uploadingMedia || isRecording) && s.sendBtnOff]}
+            onPress={startRecording}
+            disabled={uploadingMedia || isRecording}>
+            {uploadingMedia
+              ? <ActivityIndicator color="#fff" size="small" />
+              : <Ionicons name="mic" size={22} color="#fff" />
+            }
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity
+            style={[s.sendBtn, sending && s.sendBtnOff]}
+            onPress={sendMessage}
+            disabled={sending}>
+            {sending
+              ? <ActivityIndicator color="#fff" size="small" />
+              : <Text style={s.sendBtnText}>➤</Text>
+            }
+          </TouchableOpacity>
+        )}
       </View>
+
+      {/* Attach: photo / video */}
+      <Modal visible={attachOpen} transparent animationType="slide" onRequestClose={() => setAttachOpen(false)} statusBarTranslucent>
+        <TouchableOpacity style={s.backdrop} activeOpacity={1} onPress={() => setAttachOpen(false)} />
+        <View style={[s.sheet, { paddingBottom: Math.max(insets.bottom, 12) + 6 }]}>
+          <View style={s.sheetHandle} />
+          <Text style={s.sheetTitle}>Send a photo or video</Text>
+          <Text style={s.sheetSub}>Show support what happened. Photos and videos help us judge fairly.</Text>
+          <TouchableOpacity style={s.sheetRow} activeOpacity={0.6} onPress={() => pickMedia(false)}>
+            <Ionicons name="images-outline" size={22} color="#f2f2f2" />
+            <Text style={s.sheetRowTxt}>Photo or video from gallery</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={s.sheetRow} activeOpacity={0.6} onPress={() => pickMedia(true)}>
+            <Ionicons name="camera-outline" size={22} color="#f2f2f2" />
+            <Text style={s.sheetRowTxt}>Take a photo or video</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={s.sheetRow} activeOpacity={0.6} onPress={() => setAttachOpen(false)}>
+            <Ionicons name="close-outline" size={22} color="#9a9a9a" />
+            <Text style={[s.sheetRowTxt, { color: "#9a9a9a" }]}>Cancel</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
+
+      {/* Full-screen photo viewer */}
+      <Modal visible={!!viewerUrl} transparent animationType="fade" onRequestClose={() => setViewerUrl(null)} statusBarTranslucent>
+        <View style={s.viewer}>
+          {viewerUrl ? <Image source={{ uri: viewerUrl }} style={s.viewerImg} resizeMode="contain" /> : null}
+          <TouchableOpacity
+            style={[s.viewerClose, { top: insets.top + 12 }]}
+            onPress={() => setViewerUrl(null)}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+            <Ionicons name="close" size={24} color="#fff" />
+          </TouchableOpacity>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -583,6 +875,7 @@ const s = StyleSheet.create({
   dotOnline:        { backgroundColor: "#22c55e" },
   dotOffline:       { backgroundColor: "#888" },
   statusText:       { color: "#888", fontSize: 12 },
+  statusTextLive:   { color: "#22c55e", fontWeight: "700" },
   clearBtn:         { backgroundColor: "rgba(239,68,68,0.12)", borderRadius: 20, paddingHorizontal: 14, paddingVertical: 7, borderWidth: 1, borderColor: "rgba(239,68,68,0.3)" },
   clearBtnTxt:      { color: "#ef4444", fontSize: 12, fontWeight: "700" },
   loadingBox:       { flex: 1, alignItems: "center", justifyContent: "center", gap: 12 },
@@ -612,4 +905,28 @@ const s = StyleSheet.create({
   sendBtn:          { width: 48, height: 48, borderRadius: 24, backgroundColor: "#f97316", alignItems: "center", justifyContent: "center" },
   sendBtnOff:       { backgroundColor: "#2a2a2a" },
   sendBtnText:      { color: "#fff", fontSize: 18, fontWeight: "700" },
+
+  // photos, videos, voice
+  photo:            { width: 220, height: 180, borderRadius: 12 },
+  videoCard:        { flexDirection: "row", alignItems: "center", gap: 10, minWidth: 150 },
+  vRow:             { flexDirection: "row", alignItems: "center", gap: 10, minWidth: 200 },
+  vPlay:            { width: 36, height: 36, borderRadius: 18, backgroundColor: "#f97316", alignItems: "center", justifyContent: "center" },
+  vTrack:           { height: 4, borderRadius: 2, backgroundColor: "#333", overflow: "hidden" },
+  vFill:            { height: 4, borderRadius: 2, backgroundColor: "#f97316" },
+  vTime:            { color: "#8f8c86", fontSize: 11, marginTop: 4 },
+  attachBtn:        { width: 40, height: 48, alignItems: "center", justifyContent: "center", marginRight: -4 },
+  micBtn:           { width: 48, height: 48, borderRadius: 24, backgroundColor: "#2a2a2a", alignItems: "center", justifyContent: "center" },
+  recBar:           { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: "#1a0a0a", borderTopWidth: 1, borderTopColor: "#2a1a1a", paddingVertical: 10, paddingHorizontal: 16 },
+  recDot:           { width: 10, height: 10, borderRadius: 5, backgroundColor: "#ef4444" },
+  recTxt:           { color: "#ef4444", fontSize: 13, flex: 1, fontWeight: "700" },
+  backdrop:         { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.7)" },
+  sheet:            { position: "absolute", left: 0, right: 0, bottom: 0, backgroundColor: "#141414", borderTopLeftRadius: 24, borderTopRightRadius: 24, borderWidth: 1, borderColor: "#242424", paddingHorizontal: 18, paddingTop: 10 },
+  sheetHandle:      { alignSelf: "center", width: 40, height: 4, borderRadius: 2, backgroundColor: "#3a3a3c", marginBottom: 12 },
+  sheetTitle:       { color: "#fff", fontSize: 17, fontWeight: "800" },
+  sheetSub:         { color: "#8f8c86", fontSize: 12.5, lineHeight: 18, marginTop: 4, marginBottom: 8 },
+  sheetRow:         { flexDirection: "row", alignItems: "center", gap: 16, height: 52 },
+  sheetRowTxt:      { color: "#f2f2f2", fontSize: 15.5 },
+  viewer:           { flex: 1, backgroundColor: "#000", alignItems: "center", justifyContent: "center" },
+  viewerImg:        { width: "100%", height: "100%" },
+  viewerClose:      { position: "absolute", right: 16, width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(0,0,0,0.6)", alignItems: "center", justifyContent: "center" },
 });

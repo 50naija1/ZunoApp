@@ -65,6 +65,7 @@ import {
 } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { JobCancelModal } from "../components/chat/JobCancelModal";
 import { VideoPlayerModal } from "../components/chat/VideoPlayerModal";
 import { VoiceRecordingBar } from "../components/chat/VoiceRecordingBar";
 import { setupGuestPushNotifications } from "../services/notificationService";
@@ -133,8 +134,62 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
   const [viewVideo,       setViewVideo]       = useState<string | null>(null);
   const [otherTyping,     setOtherTyping]     = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [isBlocked,       setIsBlocked]       = useState(false);
+  const [blockedBy,       setBlockedBy]       = useState<string | null>(null);
+  const [artisanOnline,   setArtisanOnline]   = useState<boolean | null>(null);
+  const [isSaved,         setIsSaved]         = useState(false);
+  const [artisanId,       setArtisanId]       = useState<number | null>(null);
+  const [blockBusy,       setBlockBusy]       = useState(false);
+  const [showProfile,   setShowProfile]     = useState(false);
+  const [showReport,      setShowReport]      = useState(false);
+  const [profileData,     setProfileData]     = useState<any>(null);
+
+  const applyConvInfo = (c: any) => {
+    if (!c) return;
+    setIsBlocked(c.status === "blocked");
+    setBlockedBy(c.blocked_by || null);
+    setArtisanOnline(c.artisan_online === undefined || c.artisan_online === null ? null : !!c.artisan_online);
+    setIsSaved(!!c.is_saved);
+    if (c.artisan_id) setArtisanId(c.artisan_id);
+  };
   const listRef          = useRef<FlatList>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ── Job control (chat-request jobs only) ──
+  const [jobInfo, setJobInfo] = useState<{ job_id: number; status: string; reasons: string[] } | null>(null);
+  const [showCancelJob, setShowCancelJob] = useState(false);
+  const [jobBusy, setJobBusy] = useState(false);
+
+  const refreshJob = () => {
+    if (!conversation?.public_id) return;
+    fetch(`${API}/chat-requests/active/job?conversation=${conversation.public_id}`, { headers: { Authorization: `Bearer ${sessionToken}` } })
+      .then(r => r.json())
+      .then(d => { if (d.success) setJobInfo(d.job || null); })
+      .catch(() => {});
+  };
+  useEffect(() => {
+    if (!conversation?.public_id) return;
+    refreshJob();
+    const iv = setInterval(refreshJob, 5000);
+    return () => clearInterval(iv);
+  }, [conversation?.public_id]);
+
+  const cancelJob = async (reason: string, note: string) => {
+    if (!jobInfo || jobBusy) return;
+    setJobBusy(true);
+    try {
+      const res = await fetch(`${API}/chat-requests/job/${jobInfo.job_id}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${sessionToken}` },
+        body: JSON.stringify({ reason, note }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (res.ok && data.success) { setShowCancelJob(false); setJobInfo({ ...jobInfo, status: "cancelled" }); }
+      else Alert.alert("Could not cancel", data.message || "Please try again.");
+    } catch { Alert.alert("Network error", "Check your connection and try again."); }
+    setJobBusy(false);
+    refreshJob();
+  };
   const isLight          = !!bgTheme.light;
   const hasText          = !!input.trim();
 
@@ -203,7 +258,7 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
           headers: { Authorization: `Bearer ${sessionToken}` },
         });
         const data = await res.json();
-        if (!cancelled && data.success) setMessages(data.messages || []);
+        if (!cancelled && data.success) { setMessages(data.messages || []); applyConvInfo(data.conversation); }
         fetch(`${API}/guest/conversations/${conversation.public_id}/read`, {
           method: "POST",
           headers: { Authorization: `Bearer ${sessionToken}` },
@@ -212,12 +267,12 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
       if (!cancelled) setLoading(false);
     })();
     return () => { cancelled = true; };
-  }, [conversation]);
+  }, [conversation?.public_id]);
 
   // ── Socket.IO — merge, never replace ────────────────────────────────────
   useEffect(() => {
-    if (!conversation?.job_id) return;
-    (socketService as any).joinJobRoom?.(conversation.job_id);
+      if (!conversation?.public_id) return;
+    if (conversation.job_id) (socketService as any).joinJobRoom?.(conversation.job_id);
     if (conversation?.room) socketService.joinChatRoom(conversation.room);
 
     const unsubMsg = socketService.onChatMessage((msg: any) => {
@@ -229,7 +284,7 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
       setMessages(prev => upsertIncomingMessage(prev, msg));
     });
     const unsubTyping = socketService.onTyping((data: any) => {
-      if (String(data?.job_id) === String(conversation.job_id) && data?.sender_type !== "guest") {
+          if (conversation.job_id && String(data?.job_id) === String(conversation.job_id) && data?.sender_type !== "guest") {
         setOtherTyping(!!data.typing);
       }
     });
@@ -245,16 +300,17 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
       })
         .then(r => r.json())
         .then(d => {
-          if (!d.success) return;
+        if (!d.success) return;
+          applyConvInfo(d.conversation);
           setMessages(prev => {
             const merged = mergeServerMessages(prev, d.messages || []);
             return shouldSkipUpdate(prev, merged) ? prev : merged;
           });
         })
         .catch(() => {});
-    }, 4000);
+       }, 4000);
     return () => clearInterval(interval);
-  }, [conversation, sessionToken]);
+  }, [conversation?.public_id, sessionToken]);
 
   // Auto-scroll to the newest message whenever the list grows AND the user
   // is at (or near) the bottom already — this covers: initial load, every
@@ -308,7 +364,8 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${sessionToken}` },
         body: JSON.stringify({ message: text }),
       });
-      const data = await res.json().catch(() => ({} as any));
+           const data = await res.json().catch(() => ({} as any));
+      console.log("[send guest]", res.status, conversation.public_id, JSON.stringify(data));
       if (res.ok && data.success && data.message) {
         setMessages(prev => reconcileWithServerResponse(prev, clientId, data.message));
       } else {
@@ -529,6 +586,122 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
     );
   };
 
+  const doBlock = () => {
+    setShowMoreMenu(false);
+    if (!conversation || blockBusy) return;
+    Alert.alert(
+      "Block this artisan?",
+      `You won't be able to send or receive messages from ${conversation.artisan_name || "this artisan"}. You can unblock them anytime.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Block", style: "destructive",
+          onPress: async () => {
+            setBlockBusy(true);
+            try {
+              const res = await fetch(`${API}/guest/conversations/${conversation.public_id}/block`, {
+                method: "POST", headers: { Authorization: `Bearer ${sessionToken}` },
+              });
+              const data = await res.json().catch(() => ({} as any));
+              if (res.ok && data.success) { setIsBlocked(true); setBlockedBy("guest"); }
+              else Alert.alert("Could not block", data.message || "Please try again.");
+            } catch {
+              Alert.alert("Network error", "Check your connection and try again.");
+            }
+            setBlockBusy(false);
+          },
+        },
+      ]
+    );
+  };
+
+  const doUnblock = () => {
+    setShowMoreMenu(false);
+    if (!conversation || blockBusy) return;
+    Alert.alert(
+      "Unblock this artisan?",
+      "You will be able to send and receive messages again.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unblock",
+          onPress: async () => {
+            setBlockBusy(true);
+            try {
+              const res = await fetch(`${API}/guest/conversations/${conversation.public_id}/unblock`, {
+                method: "POST", headers: { Authorization: `Bearer ${sessionToken}` },
+              });
+              const data = await res.json().catch(() => ({} as any));
+              if (res.ok && data.success) { setIsBlocked(false); setBlockedBy(null); }
+              else Alert.alert("Could not unblock", data.message || "Please try again.");
+            } catch {
+              Alert.alert("Network error", "Check your connection and try again.");
+            }
+            setBlockBusy(false);
+          },
+        },
+      ]
+    );
+  };
+
+  const toggleFavorite = async () => {
+    setShowMoreMenu(false);
+    if (!artisanId) return;
+    const next = !isSaved;
+    try {
+      const res = await fetch(
+        next ? `${API}/guest/saved-artisans` : `${API}/guest/saved-artisans/${artisanId}`,
+        {
+          method: next ? "POST" : "DELETE",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${sessionToken}` },
+          body: next ? JSON.stringify({ artisan_id: artisanId }) : undefined,
+        }
+      );
+      const data = await res.json().catch(() => ({} as any));
+      if (res.ok && data.success) setIsSaved(next);
+      else Alert.alert("Could not update favorites", data.message || "Please try again.");
+    } catch {
+      Alert.alert("Network error", "Check your connection and try again.");
+    }
+  };
+
+  const reportArtisan = async (reason: string) => {
+    if (!conversation) return;
+    try {
+      const res = await fetch(`${API}/guest/conversations/${conversation.public_id}/report`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${sessionToken}` },
+        body: JSON.stringify({ reason }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      Alert.alert(res.ok && data.success ? "Report sent" : "Could not send report", data.message || "Please try again.");
+    } catch {
+      Alert.alert("Network error", "Check your connection and try again.");
+    }
+  };
+
+  const loadProfile = async () => {
+    setProfileData(null);
+    if (!artisanId) { setProfileData({ error: true }); return; }
+    try {
+      const res = await fetch(`${API}/artisan/public/${artisanId}`);
+      const data = await res.json();
+      if (data.success) setProfileData({ artisan: data.artisan, reviews: data.reviews || [] });
+      else setProfileData({ error: true });
+    } catch {
+      setProfileData({ error: true });
+    }
+  };
+
+  const REPORT_REASONS = [
+    "Scam or fraud",
+    "Harassment or abuse",
+    "Fake profile",
+    "Inappropriate content",
+    "Asked me to pay outside Zuno",
+    "Other",
+  ];
+
   if (!conversation) return null;
 
   const renderMessage = ({ item: m, index: i }: { item: ChatMessage; index: number }) => (
@@ -585,9 +758,28 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
             <Ionicons name="trash-outline" size={17} color="#ef4444" />
             <Text style={cd.moreMenuItemDangerTxt}>Clear Chat</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={cd.moreMenuItem} onPress={blockContact}>
-            <Ionicons name="ban-outline" size={17} color="#ef4444" />
-            <Text style={cd.moreMenuItemDangerTxt}>Block Contact</Text>
+         <TouchableOpacity style={cd.moreMenuItem} onPress={() => { setShowMoreMenu(false); setShowProfile(true); }}>
+            <Ionicons name="person-circle-outline" size={17} color={isLight ? "#111827" : "#fff"} />
+            <Text style={[cd.moreMenuItemDangerTxt, { color: isLight ? "#111827" : "#fff" }]}>View Profile</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={cd.moreMenuItem} onPress={toggleFavorite}>
+            <Ionicons name={isSaved ? "star" : "star-outline"} size={17} color="#f59e0b" />
+            <Text style={[cd.moreMenuItemDangerTxt, { color: isLight ? "#111827" : "#fff" }]}>{isSaved ? "Remove from Favorites" : "Add to Favorites"}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={cd.moreMenuItem} onPress={() => { setShowMoreMenu(false); setShowReport(true); }}>
+            <Ionicons name="warning-outline" size={17} color="#f59e0b" />
+            <Text style={[cd.moreMenuItemDangerTxt, { color: isLight ? "#111827" : "#fff" }]}>Report</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={cd.moreMenuItem}
+            onPress={isBlocked
+              ? ((!blockedBy || blockedBy === "guest")
+                  ? doUnblock
+                  : () => { setShowMoreMenu(false); Alert.alert("Chat restricted", blockedBy === "admin" ? "This chat was restricted by Zuno Support." : "This artisan has blocked this chat."); })
+              : doBlock}
+          >
+           <Ionicons name={isBlocked ? "shield-checkmark-outline" : "ban-outline"} size={17} color={isBlocked ? "#22c55e" : "#ef4444"} />
+          <Text style={[cd.moreMenuItemDangerTxt, isBlocked && { color: "#22c55e" }]}>{isBlocked ? "Unblock Artisan" : "Block Artisan"}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -644,6 +836,28 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
           </TouchableOpacity>
         )}
 
+
+        {jobInfo && (
+          <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: 1, borderTopColor: isLight ? "#e5e7eb" : "#222", backgroundColor: isLight ? "#f9fafb" : "#0f0f0f", flexDirection: "row", alignItems: "center", gap: 10 }}>
+            {(jobInfo.status === "assigned" || jobInfo.status === "in_progress") ? (
+              <>
+                <Text style={{ flex: 1, color: isLight ? "#374151" : "#d1d5db", fontSize: 12.5 }}>Job in progress. The artisan will mark it complete.</Text>
+                <TouchableOpacity onPress={() => setShowCancelJob(true)} disabled={jobBusy} activeOpacity={0.8}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 10, backgroundColor: "rgba(239,68,68,0.08)", borderWidth: 1, borderColor: "rgba(239,68,68,0.25)" }}>
+                  <Ionicons name="close-circle-outline" size={16} color="#ef4444" />
+                  <Text style={{ color: "#ef4444", fontWeight: "700", fontSize: 12.5 }}>Cancel Job</Text>
+                </TouchableOpacity>
+              </>
+            ) : jobInfo.status === "completed" ? (
+              <Text style={{ color: "#22c55e", fontWeight: "800", fontSize: 13 }}>Job completed</Text>
+            ) : (
+              <Text style={{ color: "#ef4444", fontWeight: "800", fontSize: 13 }}>This job was cancelled</Text>
+            )}
+          </View>
+        )}
+        {showCancelJob && jobInfo && (
+          <JobCancelModal reasons={jobInfo.reasons || []} busy={jobBusy} onClose={() => setShowCancelJob(false)} onConfirm={cancelJob} />
+        )}
         {replyTo && (
           <View style={[cd.replyBanner, isLight && cd.replyBannerLight]}>
             <View style={{ flex: 1 }}>
@@ -692,7 +906,26 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
             </TouchableOpacity>
           </View>
         )}
-        {isRecording ? (
+            {isBlocked ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: (keyboardVisible ? 12 : Math.max(insetsCd.bottom, 12)) + 4, borderTopWidth: 1, borderTopColor: isLight ? "#e5e7eb" : "#222", alignItems: "center", gap: 10 }}>
+            <Ionicons name="lock-closed" size={22} color="#f59e0b" />
+            <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 15, fontWeight: "800" }}>
+              {blockedBy === "admin" ? "Chat restricted" : blockedBy === "artisan" ? "This artisan has blocked this chat" : "You have blocked this artisan"}
+            </Text>
+            <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 13, textAlign: "center", lineHeight: 19 }}>
+              {blockedBy === "admin"
+                ? "This conversation was restricted by Zuno Support. You cannot send messages right now."
+                : blockedBy === "artisan"
+                  ? "You cannot send messages in this conversation."
+                  : "You cannot send or receive messages in this conversation while the block is active."}
+            </Text>
+            {(!blockedBy || blockedBy === "guest") && (
+              <TouchableOpacity onPress={doUnblock} activeOpacity={0.85} style={{ backgroundColor: "#f97316", borderRadius: 12, paddingVertical: 12, paddingHorizontal: 28, marginTop: 4 }}>
+                <Text style={{ color: "#fff", fontWeight: "800", fontSize: 14 }}>Unblock artisan</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        ) : isRecording ? (
           <VoiceRecordingBar
             seconds={recordSecs}
             onCancel={cancelRecording}
@@ -752,6 +985,85 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
         </View>
         )}
       </KeyboardAvoidingView>
+
+           <Modal visible={showProfile} transparent animationType="slide" onShow={loadProfile} onRequestClose={() => setShowProfile(false)}>
+        <TouchableOpacity style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" }} activeOpacity={1} onPress={() => setShowProfile(false)}>
+          <TouchableOpacity activeOpacity={1} style={{ backgroundColor: isLight ? "#ffffff" : "#1a1a1a", borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 36, maxHeight: "80%" }}>
+            {!profileData ? (
+              <ActivityIndicator color="#f97316" style={{ marginVertical: 40 }} />
+            ) : profileData.error ? (
+              <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", textAlign: "center", marginVertical: 40 }}>Could not load this profile. Please try again.</Text>
+            ) : (
+              <ScrollView showsVerticalScrollIndicator={false}>
+                <View style={{ alignItems: "center", marginBottom: 14 }}>
+                  <AvatarCircle
+                    uri={mediaFullUrl(profileData.artisan?.profile_photo)}
+                    label={profileData.artisan?.full_name}
+                    size={84}
+                    fallbackStyle={cd.headerAvatarFallback}
+                    initialStyle={cd.headerAvatarInitial}
+                  />
+                  <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 19, fontWeight: "900", marginTop: 10 }}>{profileData.artisan?.full_name}</Text>
+                  <Text style={{ color: "#f97316", fontSize: 13, fontWeight: "700", marginTop: 2 }}>
+                    {profileData.artisan?.category}{profileData.artisan?.subcategory ? ` • ${profileData.artisan.subcategory}` : ""}
+                  </Text>
+                  {!!profileData.artisan?.is_verified && (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 6 }}>
+                      <Ionicons name="checkmark-circle" size={16} color="#22c55e" />
+                      <Text style={{ color: "#22c55e", fontSize: 12, fontWeight: "800" }}>Verified</Text>
+                    </View>
+                  )}
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-around", marginBottom: 14 }}>
+                  <View style={{ alignItems: "center" }}>
+                    <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 17, fontWeight: "900" }}>{Number(profileData.artisan?.rating || 0).toFixed(1)} ★</Text>
+                    <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 11 }}>{profileData.artisan?.total_reviews || 0} reviews</Text>
+                  </View>
+                  <View style={{ alignItems: "center" }}>
+                    <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 17, fontWeight: "900" }}>{profileData.artisan?.jobs_completed || 0}</Text>
+                    <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 11 }}>Jobs done</Text>
+                  </View>
+                  <View style={{ alignItems: "center" }}>
+                    <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 17, fontWeight: "900" }}>{profileData.artisan?.years_experience || 0} yrs</Text>
+                    <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 11 }}>Experience</Text>
+                  </View>
+                </View>
+                {!!profileData.artisan?.lga && (
+                  <Text style={{ color: isLight ? "#374151" : "#d1d5db", fontSize: 13, marginBottom: 8 }}>📍 {profileData.artisan.lga}</Text>
+                )}
+                {!!profileData.artisan?.bio && (
+                  <Text style={{ color: isLight ? "#374151" : "#d1d5db", fontSize: 14, lineHeight: 21 }}>{profileData.artisan.bio}</Text>
+                )}
+              </ScrollView>
+            )}
+            <TouchableOpacity onPress={() => setShowProfile(false)} activeOpacity={0.85} style={{ backgroundColor: isLight ? "#f3f4f6" : "#2a2a2a", borderRadius: 12, paddingVertical: 13, alignItems: "center", marginTop: 16 }}>
+              <Text style={{ color: isLight ? "#111827" : "#fff", fontWeight: "800", fontSize: 14 }}>Close</Text>
+            </TouchableOpacity>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
+
+      <Modal visible={showReport} transparent animationType="slide" onRequestClose={() => setShowReport(false)}>
+        <TouchableOpacity style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" }} activeOpacity={1} onPress={() => setShowReport(false)}>
+          <TouchableOpacity activeOpacity={1} style={{ backgroundColor: isLight ? "#ffffff" : "#1a1a1a", borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 36 }}>
+            <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 17, fontWeight: "900" }}>Report this artisan</Text>
+            <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 13, marginTop: 4, marginBottom: 10 }}>Choose a reason. Zuno will review your report.</Text>
+            {REPORT_REASONS.map(r => (
+              <TouchableOpacity
+                key={r}
+                activeOpacity={0.7}
+                onPress={() => { setShowReport(false); reportArtisan(r); }}
+                style={{ paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: isLight ? "#e5e7eb" : "#2a2a2a" }}
+              >
+                <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 15, fontWeight: "600" }}>{r}</Text>
+              </TouchableOpacity>
+            ))}
+            <TouchableOpacity onPress={() => setShowReport(false)} activeOpacity={0.85} style={{ backgroundColor: isLight ? "#f3f4f6" : "#2a2a2a", borderRadius: 12, paddingVertical: 13, alignItems: "center", marginTop: 14 }}>
+              <Text style={{ color: isLight ? "#111827" : "#fff", fontWeight: "800", fontSize: 14 }}>Cancel</Text>
+            </TouchableOpacity>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
 
       {actionMsg && (
         <Modal visible transparent animationType="fade" onRequestClose={() => setActionMsg(null)}>

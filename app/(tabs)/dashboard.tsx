@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  BackHandler,
   Dimensions,
   Image,
   Keyboard,
@@ -25,10 +26,15 @@ import {
   View
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import ScheduledJobDashboardCard, { pickActiveScheduledJob } from "../../components/dashboard/ScheduledJobDashboardCard";
+import RatingPopup from "../../components/RatingPopup";
 import GuestSettingsScreen from "../../screens/GuestSettingsScreen";
+import PromoPopup from "../../screens/PromoPopup";
 import { iconEmoji, useZunoCatalog } from "../../screens/useZunoCatalog";
 import { setupGuestPushNotifications, setupNotificationListeners } from "../../services/notificationService";
 import { norm, smartSearch, type SearchCategory, type SearchHit, type SearchService } from "../../services/smartSearch";
+import { setThemeMode } from "../../services/themeStore";
+import { useRatingPrompt } from "../../services/useRatingPrompt";
 import BrowseScreen from "./browse";
 import PostJobScreen from "./post";
 const API = "https://zuno.ng/api";
@@ -249,6 +255,11 @@ export default function DashboardScreen() {
     })();
   }, []);
 
+  // Tells the Status pages which theme is active
+  useEffect(() => {
+    setThemeMode(isDark ? "dark" : "light");
+  }, [isDark]);
+
   const toggleTheme = useCallback(async () => {
     setIsDark(prev => {
       const next = !prev;
@@ -326,7 +337,7 @@ export default function DashboardScreen() {
     setShowBrowse(false);
     setShowSearch(false);
     setPostJobTarget(target ?? null);
-    if (target) setPostJobKey(k => k + 1);
+    setPostJobKey(k => k + 1);
     setHasOpenedPostJob(true);
     setShowPostJob(true);
   }, []);
@@ -399,6 +410,57 @@ export default function DashboardScreen() {
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [loadingSaved, setLoadingSaved] = useState(false);
   const [onlineArtisans, setOnlineArtisans] = useState<any[]>([]);
+  const [scheduledJobs, setScheduledJobs] = useState<any[]>([]);
+const [scheduledLoading, setScheduledLoading] = useState(true);
+
+  // ─── Ratings: the customer's own reputation + pending "rate your artisan" popup ───
+  const [ratingSummary, setRatingSummary] = useState<{ rating: number | null; review_count: number; jobs_requested: number } | null>(null);
+
+  const fetchRatingSummary = useCallback(async (token: string) => {
+    try {
+      const res = await fetch(`${API}/ratings/guest/summary`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data?.success) {
+        setRatingSummary({
+          rating: data.rating,
+          review_count: data.review_count,
+          jobs_requested: data.jobs_requested,
+        });
+      }
+    } catch {}
+  }, []);
+
+  const rating = useRatingPrompt("guest", sessionToken);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    fetchRatingSummary(sessionToken);
+    const iv = setInterval(() => fetchRatingSummary(sessionToken), 60000);
+    return () => clearInterval(iv);
+  }, [sessionToken, fetchRatingSummary]);
+
+  // ─── Active artisan (shown only while a job is accepted and active) ───────
+  const [activeArtisan, setActiveArtisan] = useState<any | null>(null);
+
+  const fetchActiveArtisan = useCallback(async () => {
+    if (!sessionToken) return;
+    try {
+      const res = await fetch(`${API}/guest/active-artisan`, {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      const data = await res.json();
+      setActiveArtisan(data.success ? data.active || null : null);
+    } catch {}
+  }, [sessionToken]);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    fetchActiveArtisan();
+    const iv = setInterval(fetchActiveArtisan, 20000);
+    return () => clearInterval(iv);
+  }, [sessionToken, fetchActiveArtisan]);
 
   const fetchOnlineArtisans = useCallback(async () => {
     try {
@@ -608,11 +670,27 @@ export default function DashboardScreen() {
     } catch {}
   }, []);
 
-  useEffect(() => {
+    const fetchScheduledJobs = useCallback(async (token: string) => {
+    try {
+      const res = await fetch(`${API}/guest/scheduled-jobs`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      setScheduledJobs(data.success ? data.scheduled_jobs || [] : []);
+    } catch (e) {
+      // A failure here must never break the dashboard: just show no card.
+      console.warn("[dashboard] scheduled jobs failed to load", e);
+      setScheduledJobs([]);
+    }
+    setScheduledLoading(false);
+  }, []);
+
+   useEffect(() => {
     if (!sessionToken) return;
     fetchJobs(sessionToken);
     fetchSavedArtisans(sessionToken);
     fetchUnreadCount(sessionToken);
+    fetchScheduledJobs(sessionToken);
   }, [sessionToken]);
 
   useEffect(() => {
@@ -622,13 +700,31 @@ export default function DashboardScreen() {
   }, [sessionToken]);
 
   // ─── Refetch + re-detect location when this tab regains focus. ───────────
-  useFocusEffect(
+    useFocusEffect(
     useCallback(() => {
       detectLocation();
       if (!sessionToken) return;
       fetchJobs(sessionToken);
       fetchUnreadCount(sessionToken);
+      fetchScheduledJobs(sessionToken);
     }, [sessionToken, detectLocation])
+  );
+ useFocusEffect(
+    useCallback(() => {
+      const onBack = () => {
+        if (showSettings) { setShowSettings(false); return true; }
+        if (drawerOpen) { setDrawerOpen(false); return true; }
+        if (showSearch) { setShowSearch(false); return true; }
+        if (showQuickSheet) { setShowQuickSheet(false); return true; }
+        if (showPostJob) { setShowPostJob(false); return true; }
+        if (showBrowse) { setShowBrowse(false); return true; }
+        if (tab !== "home") { setTab("home"); return true; }
+        BackHandler.exitApp();
+        return true;
+      };
+      const sub = BackHandler.addEventListener("hardwareBackPress", onBack);
+      return () => sub.remove();
+    }, [showSettings, drawerOpen, showSearch, showQuickSheet, showPostJob, showBrowse, tab])
   );
 
   const unsaveArtisan = async (artisanId: number) => {
@@ -757,16 +853,39 @@ export default function DashboardScreen() {
     router.replace("/");
   };
 
+  // Where popup-ad taps of type "app screen" go. Type these names in the admin panel.
+  const handlePromoNavigate = (screen: string) => {
+    switch (screen) {
+      case "ask-zuno":  openZunoAI(); break;
+      case "post-job":  openPostJob(); break;
+      case "browse":    openBrowse(); break;
+      case "scheduled": openScheduled(); break;
+      case "invite":    inviteFriends(); break;
+      case "jobs":      goTab("job"); break;
+      case "history":   goTab("history"); break;
+      case "profile":   goTab("profile"); break;
+      case "chat":      openChat(); break;
+      case "support":   router.push("/support-chat"); break;
+      case "status":    router.push("/status"); break;
+      default: break;
+    }
+  };
+
   const firstName = displayName.split(" ")[0];
 
   // Stable callbacks so the memoised HomeTab doesn't re-render while scrolling.
   const pickService = useCallback((target: PostTarget) => openPostJob(target), [openPostJob]);
-  const openPostJobPlain = useCallback(() => openPostJob(), [openPostJob]);
+const openPostJobPlain = useCallback(() => openPostJob(), [openPostJob]);
+
+  const activeScheduledJob = useMemo(
+    () => (scheduledLoading ? null : pickActiveScheduledJob(scheduledJobs)),
+    [scheduledJobs, scheduledLoading]
+  );
 
   // ─── Quick Access — data-driven. One array feeds both the Home grid
   // (core=true items) and the full "See all" sheet (every item). ───────────
   const allQuickItems = useMemo(() => ([
-    { key: "chats",     icon: "chatbubble-ellipses", label: "Chats",           sub: "Continue conversations",          color: C.orange,  badge: unreadCount,          onPress: openChat,                       core: true },
+      { key: "askzuno",   icon: "sparkles",            label: "Ask Zuno",        sub: "Get instant help and guidance",   color: "#8b5cf6", badge: 0,                     onPress: openZunoAI,                      core: true },
     { key: "jobs",      icon: "briefcase",           label: "My Jobs",         sub: "Track your jobs",                 color: "#f04438", badge: 0,                     onPress: () => goTab("job"),              core: true },
     { key: "scheduled", icon: "calendar",            label: "Scheduled Jobs",  sub: "Manage recurring services",       color: "#8b5cf6", badge: 0,                     onPress: openScheduled,                   core: true },
     { key: "invite",    icon: "people",              label: "Invite Friends",  sub: "Bring friends to Zuno",           color: "#3b82f6", badge: 0,                     onPress: inviteFriends,                   core: true },
@@ -806,7 +925,14 @@ export default function DashboardScreen() {
           <View>
             <Text style={styles.s.logo}>Zuno</Text>
           </View>
-          <View style={{ flex: 1 }} />
+           <View style={{ flex: 1 }} />
+          <Switch
+            value={isDark}
+            onValueChange={toggleTheme}
+            trackColor={{ false: C.border, true: C.orange }}
+            thumbColor="#ffffff"
+            style={{ marginRight: 4, transform: [{ scale: 0.85 }] }}
+          />
           <TouchableOpacity
             style={styles.s.bellBtn}
             onPress={() => comingSoon("Notifications")}
@@ -857,7 +983,16 @@ export default function DashboardScreen() {
             onPickService={pickService}
             onOpenPostJob={openPostJobPlain}
             onOpenScheduled={openScheduled}
-            onSeeAllQuick={openQuickSheet}
+          onSeeAllQuick={openQuickSheet}
+      scheduledJob={activeScheduledJob}
+            ratingSummary={ratingSummary}
+            profilePhoto={profilePhoto}
+            pendingRating={rating.current ? null : (rating.pendingItems[0] || null)}
+            onOpenRating={rating.openItem}
+             onOpenRatingSummary={() => goTab("profile")}
+            onOpenSupport={() => router.push("/support-chat")}
+            activeArtisan={activeArtisan}
+            onTrack={() => router.push({ pathname: "/track", params: { job_id: String(activeArtisan?.job_id) } } as any)}
           />
         )}
          {tab === "job" && <JobTab C={C} styles={styles} jobs={jobs} loading={loadingJobs} onDelete={deleteJob} />}
@@ -882,6 +1017,27 @@ export default function DashboardScreen() {
           />
         )}
       </ScrollView>
+
+            <RatingPopup
+        visible={!!rating.current}
+        item={rating.current}
+        raterRole="customer"
+        submitting={rating.submitting}
+        success={rating.success}
+        error={rating.error}
+        onClose={rating.dismiss}
+        onSubmit={rating.submit}
+      />
+
+       <PromoPopup
+        audience="customer"
+        enabled={
+          !checkingSession && !!sessionToken && tab === "home" &&
+          !showPostJob && !showBrowse && !showSearch && !showQuickSheet &&
+          !drawerOpen && !showSettings && !rating.current
+        }
+        onNavigate={handlePromoNavigate}
+      />
 
       <GuestSettingsScreen
         visible={showSettings}
@@ -982,7 +1138,6 @@ export default function DashboardScreen() {
           onBrowseAll={() => openPostJob()}
         />
       </Animated.View>
-
       {/* ─── Custom bottom nav ─────────────────────────────────────────────── */}
       <View
         style={[styles.nav.wrap, { paddingBottom: Math.max(insets.bottom, 14) }]}
@@ -994,18 +1149,14 @@ export default function DashboardScreen() {
           onPress={() => goTab("home")}
         />
         <NavItem
-          C={C} styles={styles}
-          icon="images"
-          label="Status"
-          active={false}
+          C={C} styles={styles} icon="images" label="Status" highlight
           onPress={() => router.push("/status")}
         />
-        <View style={styles.nav.centerItem}>
-          <TouchableOpacity style={styles.nav.centerBtn} activeOpacity={0.85} onPress={openZunoAI}>
-            <Ionicons name="sparkles" size={26} color="#ffffff" />
-          </TouchableOpacity>
-          <Text style={styles.nav.centerLabel}>Ask Zuno</Text>
-        </View>
+        <NavItem
+          C={C} styles={styles} icon="chatbubble-ellipses" label="Chat" filled
+          badge={unreadCount}
+          onPress={openChat}
+        />
         <NavItem
           C={C} styles={styles} icon="time" label="History"
           active={tab === "history" && !showPostJob && !showBrowse}
@@ -1338,8 +1489,9 @@ function SideDrawer({
   );
 }
 
-// ─── Bold pill-active bottom nav item ────────────────────────────────────────
-const NavItem = memo(function NavItem({ C, styles, icon, label, active, onPress }: any) {
+// ─── Bottom nav item: round button + label (all 5 identical in size) ─────────
+const NavItem = memo(function NavItem({ C, styles, icon, label, active, highlight, filled, badge, onPress }: any) {
+  const orange = active || highlight;
   return (
     <TouchableOpacity
       style={styles.nav.item}
@@ -1347,10 +1499,27 @@ const NavItem = memo(function NavItem({ C, styles, icon, label, active, onPress 
       onPress={onPress}
       hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
     >
-      <View style={[styles.nav.iconPill, active && { backgroundColor: C.orange + "24" }]}>
-        <Ionicons name={icon} size={24} color={active ? C.orange : C.grey2} />
+      <View
+        style={[
+          styles.nav.circle,
+          orange && styles.nav.circleActive,
+          filled && styles.nav.circleFilled,
+        ]}
+      >
+        <Ionicons
+          name={icon}
+          size={24}
+          color={filled ? "#ffffff" : orange ? C.orange : C.grey2}
+        />
+        {badge > 0 && (
+          <View style={styles.nav.badge}>
+            <Text style={styles.nav.badgeTxt}>{badge > 9 ? "9+" : badge}</Text>
+          </View>
+        )}
       </View>
-      <Text style={[styles.nav.itemTxt, active && { color: C.orange, fontWeight: "900" }]}>{label}</Text>
+      <Text style={[styles.nav.itemTxt, (orange || filled) && styles.nav.itemTxtActive]}>
+        {label}
+      </Text>
     </TouchableOpacity>
   );
 });
@@ -1360,7 +1529,8 @@ const NavItem = memo(function NavItem({ C, styles, icon, label, active, onPress 
 // Quick Access → compact promo.
 const HomeTab = memo(function HomeTab({
   C, styles, firstName, locationLabel, locationState, onLocationPress,
-  quickItems, onOpenSearch, onlineArtisans, popularServices, onOpenBrowse, onPickService, onOpenPostJob, onOpenScheduled, onSeeAllQuick,
+  quickItems, onOpenSearch, onlineArtisans, popularServices, onOpenBrowse, onPickService, onOpenPostJob, onOpenScheduled, onSeeAllQuick, scheduledJob, activeArtisan, onTrack,
+  ratingSummary, profilePhoto, pendingRating, onOpenRating, onOpenRatingSummary, onOpenSupport,
 }: any) {
   const { width } = useWindowDimensions();
   const gridGap = 10;
@@ -1369,8 +1539,18 @@ const HomeTab = memo(function HomeTab({
 
   return (
     <View>
-      {/* Greeting */}
-      <View style={styles.home.greetWrap}>
+         {/* Greeting */}
+      <View style={[styles.home.greetWrap, { paddingRight: 92 }]}>
+        <TouchableOpacity
+          onPress={onOpenSupport}
+          style={styles.home.helpWrap}
+          accessibilityRole="button"
+          accessibilityLabel="Help. Contact customer care">
+          <View style={styles.home.helpCircle}>
+            <Ionicons name="headset" size={22} color={C.orange} />
+          </View>
+          <Text style={styles.home.helpTxt}>Help</Text>
+        </TouchableOpacity>
         <Text style={styles.home.greetTxt} numberOfLines={2}>
           Good {timeOfDay()},{" "}
           <Text style={styles.home.greetName}>{firstName}</Text>
@@ -1398,6 +1578,8 @@ const HomeTab = memo(function HomeTab({
         </TouchableOpacity>
       </View>
 
+       
+
       {/* Smart Search bar */}
       <TouchableOpacity style={styles.home.searchBar} activeOpacity={0.85} onPress={onOpenSearch}>
         <Ionicons name="search" size={22} color={C.grey1} />
@@ -1405,26 +1587,49 @@ const HomeTab = memo(function HomeTab({
         <Ionicons name="chevron-forward" size={20} color={C.grey1} />
       </TouchableOpacity>
 
-      {/* Popular service chips */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={styles.home.chipsContent}
-        style={{ flexGrow: 0 }}
-      >
-        {(popularServices || []).slice(0, 8).map((sv: any) => (
-          <TouchableOpacity
-            key={`${sv.categorySlug}:${sv.name}`}
-            style={styles.home.chip}
-            activeOpacity={0.8}
-            onPress={() => onPickService({ service: sv.name, categorySlug: sv.categorySlug })}
-          >
-            <Text style={{ fontSize: 15 }}>{sv.emoji || "🛠️"}</Text>
-            <Text style={styles.home.chipTxt} numberOfLines={1}>{sv.name}</Text>
-          </TouchableOpacity>
-        ))}
-      </ScrollView>
+         {/* Customer rating summary — real values from the server, never typed in */}
+      <TouchableOpacity style={styles.rt.strip} activeOpacity={0.85} onPress={onOpenRatingSummary}>
+        <View style={styles.rt.avatarRing}>
+          {profilePhoto ? (
+            <Image source={{ uri: photoUrl(profilePhoto) ?? undefined }} style={styles.rt.avatarImg} />
+          ) : (
+            <Ionicons name="person" size={26} color="#ffffff" />
+          )}
+        </View>
+        <View style={styles.rt.cell}>
+          <View style={styles.rt.valRow}>
+            <Ionicons name="star" size={20} color="#f59e0b" />
+            <Text style={styles.rt.val}>
+              {ratingSummary && ratingSummary.review_count > 0 && ratingSummary.rating != null
+                ? ratingSummary.rating.toFixed(1)
+                : "—"}
+            </Text>
+          </View>
+          <Text style={styles.rt.lbl}>
+            ({ratingSummary?.review_count ?? 0} {ratingSummary?.review_count === 1 ? "Review" : "Reviews"})
+          </Text>
+        </View>
+        <View style={styles.rt.divider} />
+        <View style={styles.rt.cell}>
+          <View style={styles.rt.valRow}>
+            <Ionicons name="briefcase" size={20} color={C.orange} />
+            <Text style={styles.rt.val}>{ratingSummary?.jobs_requested ?? 0}</Text>
+          </View>
+          <Text style={styles.rt.lbl}>Jobs Requested</Text>
+        </View>
+        <Ionicons name="chevron-forward" size={18} color={C.grey2} />
+      </TouchableOpacity>
+
+      {pendingRating && (
+        <TouchableOpacity style={styles.rt.rateCard} activeOpacity={0.85} onPress={() => onOpenRating(pendingRating)}>
+          <View style={styles.rt.rateIcon}><Ionicons name="star" size={20} color="#f59e0b" /></View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.rt.rateTitle}>Rate {pendingRating.other_name}</Text>
+            <Text style={styles.rt.rateSub} numberOfLines={1}>{pendingRating.job_title} · tap to rate</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color="#f59e0b" />
+        </TouchableOpacity>
+      )}
 
       {/* Primary actions */}
       <View style={styles.home.actionsRow}>
@@ -1443,11 +1648,61 @@ const HomeTab = memo(function HomeTab({
             <Ionicons name="calendar" size={22} color="#ffffff" />
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.home.actionTitle} numberOfLines={1}>Schedule Job</Text>
+        <Text style={styles.home.actionTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>Schedule Job</Text>
             <Text style={styles.home.actionSubSchedule} numberOfLines={2}>Weekly / Monthly</Text>
           </View>
         </TouchableOpacity>
       </View>
+
+            {activeArtisan && (() => {
+        const stage = activeArtisan.stage || "accepted";
+        const stageText: Record<string, string> = {
+          accepted: "Accepted", on_the_way: "On the way", arrived: "Arrived",
+          working: "Job in progress", getting_materials: "Getting materials", returning: "Returning",
+        };
+        const stageColor: Record<string, string> = {
+          getting_materials: C.amber, accepted: C.orange,
+        };
+        const color = stageColor[stage] || C.green;
+        const a = activeArtisan.artisan || {};
+        const img = photoUrl(a.photo);
+        return (
+          <TouchableOpacity
+            activeOpacity={0.88}
+            onPress={onTrack}
+            style={{
+              marginHorizontal: 16, marginTop: 14, padding: 14, borderRadius: 18,
+              backgroundColor: C.surface, borderWidth: 1, borderColor: C.orange,
+              flexDirection: "row", alignItems: "center", gap: 12,
+            }}>
+            {img ? (
+              <Image source={{ uri: img }} style={{ width: 54, height: 54, borderRadius: 27, borderWidth: 2, borderColor: C.orange }} />
+            ) : (
+              <View style={{ width: 54, height: 54, borderRadius: 27, backgroundColor: C.orange, alignItems: "center", justifyContent: "center" }}>
+                <Ionicons name="person" size={24} color="#fff" />
+              </View>
+            )}
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: C.grey2, fontSize: 11, fontWeight: "800", letterSpacing: 0.6 }}>YOUR ARTISAN</Text>
+              <Text style={{ color: C.text, fontSize: 16, fontWeight: "900", marginTop: 1 }} numberOfLines={1}>{a.name || "Artisan"}</Text>
+              <Text style={{ color: C.grey1, fontSize: 12.5 }} numberOfLines={1}>
+                {a.category || activeArtisan.job_title}{a.rating ? `  ·  ⭐ ${a.rating.toFixed(1)}` : ""}
+              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", marginTop: 5, gap: 6 }}>
+                <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color }} />
+                <Text style={{ color, fontSize: 12.5, fontWeight: "800" }}>{stageText[stage] || "Accepted"}</Text>
+              </View>
+            </View>
+            <View style={{ backgroundColor: C.orange, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 10 }}>
+              <Text style={{ color: "#fff", fontWeight: "900", fontSize: 12.5 }}>Track Arrival</Text>
+            </View>
+          </TouchableOpacity>
+        );
+      })()}
+
+      {scheduledJob && (
+        <ScheduledJobDashboardCard C={C} job={scheduledJob} onPress={onOpenScheduled} />
+      )}
 
       {/* Quick Access */}
       <View style={styles.home.sectionRow}>
@@ -2193,22 +2448,26 @@ function buildStyles(C: Theme) {
   });
 
   const nav = StyleSheet.create({
-    wrap:          { flexDirection: "row", alignItems: "flex-end", justifyContent: "space-around", position: "absolute", left: 0, right: 0, bottom: 0, backgroundColor: C.navBg, borderTopWidth: 1, borderTopColor: C.navLine, paddingTop: 10, elevation: 24, shadowColor: "#000", shadowOpacity: 0.4, shadowRadius: 16, shadowOffset: { width: 0, height: -4 }, zIndex: 20 },
-    item:          { alignItems: "center", gap: 2, paddingVertical: 4, width: 68 },
-    iconPill:      { width: 52, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center" },
-    itemTxt:       { color: C.grey2, fontSize: 11, fontWeight: "700", letterSpacing: 0.2 },
-    centerItem:    { alignItems: "center", width: 68 },
-    centerBtn:     { width: 58, height: 58, borderRadius: 29, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", marginTop: -28, borderWidth: 4, borderColor: C.bg, shadowColor: C.orange, shadowOpacity: 0.5, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 6 },
-    centerLabel:   { color: C.orange, fontSize: 11, fontWeight: "900", letterSpacing: 0.2, marginTop: 2 },
+    wrap:          { flexDirection: "row", alignItems: "flex-start", position: "absolute", left: 0, right: 0, bottom: 0, backgroundColor: C.navBg, borderTopWidth: 1, borderTopColor: C.navLine, paddingTop: 10, paddingHorizontal: 6, elevation: 24, shadowColor: "#000", shadowOpacity: 0.4, shadowRadius: 16, shadowOffset: { width: 0, height: -4 }, zIndex: 20 },
+    item:          { flex: 1, alignItems: "center" },
+    circle:        { width: 50, height: 50, borderRadius: 25, alignItems: "center", justifyContent: "center", borderWidth: 2, borderColor: C.mode === "dark" ? "#3a3d42" : C.border, backgroundColor: C.mode === "dark" ? "#1a1d22" : C.surface2 },
+    circleActive:  { borderColor: C.orange, backgroundColor: C.orange + "1F" },
+    circleFilled:  { borderColor: C.orange, backgroundColor: C.orange },
+    itemTxt:       { color: C.grey2, fontSize: 12, fontWeight: "700", marginTop: 5, letterSpacing: 0.2 },
+    itemTxtActive: { color: C.orange, fontWeight: "900" },
+    badge:         { position: "absolute", top: -6, right: -6, minWidth: 22, height: 22, borderRadius: 11, backgroundColor: "#ef4444", alignItems: "center", justifyContent: "center", paddingHorizontal: 5, borderWidth: 2, borderColor: C.navBg },
+    badgeTxt:      { color: "#ffffff", fontSize: 11, fontWeight: "900" },
   });
-
   const dark = C.mode === "dark";
 
   const home = StyleSheet.create({
     // ─── Greeting + location ────────────────────────────────────────────
     greetWrap:      { paddingHorizontal: 16, marginTop: 10 },
     greetTxt:       { color: C.grey1, fontSize: 20, fontWeight: "500" },
-    greetName:      { color: C.text, fontSize: 26, fontWeight: "900" },
+      greetName:    { color: C.text, fontSize: 26, fontWeight: "900" },
+    helpWrap:       { position: "absolute", right: 16, top: 0, alignItems: "center", zIndex: 5 },
+    helpCircle:     { width: 48, height: 48, borderRadius: 24, borderWidth: 2, borderColor: C.orange, backgroundColor: C.orangeDim, alignItems: "center", justifyContent: "center" },
+    helpTxt:        { color: C.orange, fontSize: 11.5, fontWeight: "800", marginTop: 3 },
     locRow:         { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", marginTop: 6, maxWidth: "100%" },
     locTxt:         { color: C.grey1, fontSize: 15, fontWeight: "500", marginLeft: 6, flexShrink: 1 },
 
@@ -2223,14 +2482,14 @@ function buildStyles(C: Theme) {
 
     // ─── Post / Schedule actions ────────────────────────────────────────
     actionsRow:     { flexDirection: "row", gap: 12, paddingHorizontal: 16, marginTop: 4 },
-    actionCard:     { flex: 1, flexDirection: "row", alignItems: "center", gap: 10, minHeight: 78, borderRadius: 18, paddingHorizontal: 12, paddingVertical: 12 },
+      actionCard:     { flex: 1, height: 84, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 18, paddingHorizontal: 10 },
     actionPost:     { backgroundColor: C.orange },
     actionSchedule: { backgroundColor: dark ? "#0b3b26" : "#dff5e7", borderWidth: 1, borderColor: "rgba(34,197,94,0.35)" },
-    actionIconPost: { width: 42, height: 42, borderRadius: 21, backgroundColor: "#ffffff", alignItems: "center", justifyContent: "center" },
-    actionIconSchedule: { width: 42, height: 42, borderRadius: 21, backgroundColor: "#22c55e", alignItems: "center", justifyContent: "center" },
-    actionTitle:    { color: dark ? "#ffffff" : "#111111", fontSize: 15.5, fontWeight: "800" },
-    actionSubPost:  { color: "rgba(255,255,255,0.92)", fontSize: 12, marginTop: 2 },
-    actionSubSchedule: { color: dark ? "#b7e4c7" : "#166534", fontSize: 12, marginTop: 2 },
+    actionIconPost: { width: 38, height: 38, borderRadius: 19, backgroundColor: "#ffffff", alignItems: "center", justifyContent: "center" },
+    actionIconSchedule: { width: 38, height: 38, borderRadius: 19, backgroundColor: "#22c55e", alignItems: "center", justifyContent: "center" },
+    actionTitle:    { color: dark ? "#ffffff" : "#111111", fontSize: 14.5, fontWeight: "800" },
+    actionSubPost:  { color: "rgba(255,255,255,0.92)", fontSize: 11.5, marginTop: 2 },
+    actionSubSchedule: { color: dark ? "#b7e4c7" : "#166534", fontSize: 11.5, marginTop: 2 },
 
     // ─── Section header ─────────────────────────────────────────────────
     sectionRow:     { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginHorizontal: 16, marginTop: 22, marginBottom: 12 },
@@ -2446,5 +2705,21 @@ function buildStyles(C: Theme) {
     trustSub:      { color: C.grey2, fontSize: 11.5, lineHeight: 16 },
   });
 
-  return { s, nav, home, jc, hs, pf, ov, qs, drawer, so };
+    // ─── Rating strip + "rate your artisan" card ─────────────────────────────
+  const rt = StyleSheet.create({
+    strip:      { flexDirection: "row", alignItems: "center", marginHorizontal: 16, marginTop: 14, backgroundColor: dark ? "#0f1216" : C.surface, borderRadius: 20, borderWidth: 1, borderColor: dark ? "#2a2e35" : C.border, paddingVertical: 12, paddingHorizontal: 12 },
+    avatarRing: { width: 56, height: 56, borderRadius: 28, borderWidth: 2, borderColor: C.orange, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", overflow: "hidden", marginRight: 12 },
+    avatarImg:  { width: "100%", height: "100%" },
+    cell:       { flex: 1, alignItems: "center" },
+    valRow:     { flexDirection: "row", alignItems: "center", gap: 6 },
+    val:        { color: C.text, fontSize: 22, fontWeight: "900" },
+    lbl:        { color: C.grey2, fontSize: 12.5, marginTop: 2 },
+    divider:    { width: 1, height: 40, backgroundColor: C.border, marginHorizontal: 6 },
+    rateCard:   { flexDirection: "row", alignItems: "center", gap: 12, marginHorizontal: 16, marginTop: 12, backgroundColor: "rgba(245,158,11,0.12)", borderRadius: 16, borderWidth: 1, borderColor: "rgba(245,158,11,0.4)", padding: 14 },
+    rateIcon:   { width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(245,158,11,0.18)", alignItems: "center", justifyContent: "center" },
+    rateTitle:  { color: C.text, fontSize: 15, fontWeight: "800" },
+    rateSub:    { color: C.grey2, fontSize: 12.5, marginTop: 2 },
+  });
+
+  return { s, nav, home, jc, hs, pf, ov, qs, drawer, so, rt };
 }

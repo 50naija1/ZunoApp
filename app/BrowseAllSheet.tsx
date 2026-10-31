@@ -21,7 +21,7 @@ import {
   View
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-
+import { useZunoCatalog } from "../screens/useZunoCatalog";
 const API      = "https://zuno.ng/api";
 const ADMIN_WA = "2348144202404";
 const { width: SW, height: SH } = Dimensions.get("window");
@@ -76,6 +76,17 @@ const TRADES = [
 ];
 
 type Trade = { key: string; icon: string };
+
+const TRADE_ICONS: Record<string, string> = {
+  "AC Technician": "snowflake", "Electrician": "flash", "Plumber": "faucet", "Cleaner": "broom",
+  "Painter": "format-paint", "Carpenter": "wrench", "Welder": "fire", "Generator Repair": "engine",
+  "Tiler": "home-variant", "Fumigation": "bug", "CCTV / Security": "cctv", "Auto Mechanic": "car-wrench",
+  "Washing Machine Repair": "washing-machine", "Refrigerator Repair": "fridge", "Roof Repair": "home-roof",
+  "Inverter / Solar": "solar-power", "Photography": "camera", "Computer & Phone Repair": "laptop",
+  "Locksmith": "key",
+};
+const iconFor = (k: string) => TRADE_ICONS[k] || "tools";
+const isOnline = (a: any) => a.is_available === 1;
 
 // Set of all named trade keys (excluding "All") — used to filter "Other Services"
 const NAMED_TRADES = new Set(TRADES.filter(t => t.key !== "All").map(t => t.key));
@@ -692,8 +703,8 @@ function ArtisanSheet({ artisan, onClose }: { artisan: any; onClose: () => void 
 }
 
 // ─── Main Browse Screen ───────────────────────────────────────────────────────
-export default function BrowseScreen({ visible = true }: {
-  visible?: boolean; onClose?: () => void;
+export default function BrowseScreen({ visible = true, initialOnlineOnly = false }: {
+visible?: boolean; onClose?: () => void; initialOnlineOnly?: boolean;
 }) {
   const insets = useSafeAreaInsets();
   const [selectedLGA,     setSelectedLGA]     = useState("All Areas");
@@ -713,34 +724,47 @@ export default function BrowseScreen({ visible = true }: {
     return () => clearTimeout(t);
   }, [query]);
 
+  const { cities } = useZunoCatalog();
+  const [onlineOnly, setOnlineOnly] = useState(initialOnlineOnly);
+
+  const lgaOptions = useMemo(() => ["All Areas", ...cities], [cities]);
   const filteredLGAs = useMemo(
-    () => LGAS.filter(l => l.toLowerCase().includes(lgaSearch.toLowerCase())),
-    [lgaSearch]
+    () => lgaOptions.filter(l => l.toLowerCase().includes(lgaSearch.toLowerCase())),
+    [lgaOptions, lgaSearch]
   );
 
-  // Group once, in memory
+  const onlineTotal = useMemo(() => data.filter(isOnline).length, [data]);
+  const shown = useMemo(() => (onlineOnly ? data.filter(isOnline) : data), [data, onlineOnly]);
+
   const byTrade = useMemo(() => {
     const m: Record<string, any[]> = {};
-    for (const a of data) (m[a.category] = m[a.category] || []).push(a);
+    for (const a of shown) {
+      const cat = a.category && String(a.category).trim() ? a.category : "Other";
+      (m[cat] = m[cat] || []).push(a);
+    }
     return m;
-  }, [data]);
-  const others = useMemo(() => data.filter(a => !NAMED_TRADES.has(a.category)), [data]);
+  }, [shown]);
+
+  const trades = useMemo<Trade[]>(() => {
+    const onlineIn = (k: string) => byTrade[k].filter(isOnline).length;
+    const keys = Object.keys(byTrade).sort((a, b) =>
+      (onlineIn(b) - onlineIn(a)) || (byTrade[b].length - byTrade[a].length) || a.localeCompare(b));
+    return [{ key: "All", icon: "view-grid" }, ...keys.map(k => ({ key: k, icon: iconFor(k) }))];
+  }, [byTrade]);
 
   const expanded = activeTrade !== "All";
-  const activeIcon = TRADES.find(t => t.key === activeTrade)?.icon || "view-grid";
+  const activeIcon = trades.find(t => t.key === activeTrade)?.icon || "view-grid";
 
   const sections = useMemo<Section[]>(() => {
     if (expanded) return [];
     const out: Section[] = [];
-    for (const t of TRADES) {
+    for (const t of trades) {
       if (t.key === "All") continue;
       if (q && !t.key.toLowerCase().includes(q)) continue;
-      const items = byTrade[t.key];
-      if (items && items.length) out.push({ key: t.key, trade: t, items });
+      out.push({ key: t.key, trade: t, items: byTrade[t.key] });
     }
-    if (!q && others.length) out.push({ key: "__other", trade: OTHER_TRADE, items: others });
     return out;
-  }, [expanded, q, byTrade, others]);
+  }, [expanded, q, trades, byTrade]);
 
   const gridItems = useMemo(() => {
     if (!expanded) return [];
@@ -806,9 +830,14 @@ export default function BrowseScreen({ visible = true }: {
         </TouchableOpacity>
       </View>
 
+          <TouchableOpacity style={[sc.onlineChip, onlineOnly && sc.onlineChipOn]} onPress={() => setOnlineOnly(v => !v)} activeOpacity={0.85}>
+        <View style={sc.onlineChipDot} />
+        <Text style={[sc.onlineChipTxt, onlineOnly && { color: C.white }]}>{onlineTotal} online now</Text>
+      </TouchableOpacity>
+
       {/* Trade tiles */}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={sc.tilesRow} style={sc.tilesScroll}>
-        {TRADES.map(t => {
+      {trades.map(t => {
           const on = activeTrade === t.key;
           return (
             <TouchableOpacity
@@ -1010,6 +1039,10 @@ const sc = StyleSheet.create({
   lgaBtnTxt:  { flex:1, color:C.white, fontSize:14, fontWeight:"600" },
 
   tilesScroll:{ flexGrow:0, marginBottom:4 },
+  onlineChip:    { flexDirection:"row", alignItems:"center", alignSelf:"flex-start", gap:7, marginHorizontal:16, marginBottom:12, backgroundColor:C.greenDim, borderWidth:1, borderColor:C.green, borderRadius:20, paddingHorizontal:14, paddingVertical:8 },
+  onlineChipOn:  { backgroundColor:C.green },
+  onlineChipDot: { width:8, height:8, borderRadius:4, backgroundColor:C.green },
+  onlineChipTxt: { color:C.green, fontSize:13, fontWeight:"800" },
   tilesRow:   { paddingHorizontal:16, gap:10, paddingVertical:4 },
   tile:       { width:88, height:88, borderRadius:16, backgroundColor:C.card, borderWidth:1, borderColor:C.border, alignItems:"center", justifyContent:"center", gap:7, paddingHorizontal:6 },
   tileOn:     { backgroundColor:C.orange, borderColor:C.orange, shadowColor:C.orange, shadowOpacity:0.45, shadowRadius:10, shadowOffset:{ width:0, height:4 }, elevation:8 },

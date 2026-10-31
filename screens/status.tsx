@@ -77,6 +77,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebView } from "react-native-webview";
 import { setStatusViewerOpen } from "../services/statusViewerStore";
+import PromotedOnZuno from "./PromotedOnZuno";
 
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -2112,6 +2113,64 @@ function getSpotlightGalleryItems(campaign: SpotlightCampaign): SpotlightMediaIt
   return [{ type: campaign.media_type, url: campaign.media_url, thumbnail_url: campaign.thumbnail_url }];
 }
 
+// Spotlight image: shows the WHOLE ad (never cropped or stretched) in the
+// space above the caption panel. A blurred copy fills any empty sides.
+function SpotlightImage({
+  uri,
+  topInset,
+  bottomInset,
+}: {
+  uri: string;
+  topInset: number;
+  bottomInset: number;
+}) {
+  return (
+    <View style={StyleSheet.absoluteFill}>
+      <Image
+        source={{ uri }}
+        style={StyleSheet.absoluteFill}
+        contentFit="cover"
+        blurRadius={30}
+      />
+      <View
+        style={[StyleSheet.absoluteFill, { backgroundColor: "rgba(0,0,0,0.45)" }]}
+      />
+      <Image
+        source={{ uri }}
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: topInset,
+          bottom: bottomInset,
+        }}
+        contentFit="contain"
+      />
+    </View>
+  );
+}
+
+// Styles used ONLY by the Spotlight caption panel (kept separate so the
+// regular Status viewer is not affected).
+const spotlightPanelStyles = StyleSheet.create({
+  panel: {
+    backgroundColor: "rgba(12,12,16,0.82)",
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.12)",
+    padding: 14,
+    marginBottom: 12,
+  },
+  headline: { color: "#ffffff", fontSize: 15.5, fontWeight: "800", lineHeight: 21 },
+  description: {
+    color: "rgba(255,255,255,0.88)",
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 6,
+  },
+  readMore: { color: CLR.orange, fontSize: 13, fontWeight: "700", marginTop: 8 },
+});
+
 export function SpotlightViewer({
   campaign,
   onClose,
@@ -2126,6 +2185,8 @@ export function SpotlightViewer({
   const [itemIdx, setItemIdx] = useState(0);
   const [paused, setPaused] = useState(false);
   const hasTrackedOpen = useRef(false);
+    const [footerH, setFooterH] = useState(230);
+  const [expanded, setExpanded] = useState(false);
   const progressAnims = useRef<Animated.Value[]>(
     galleryItems.map(() => new Animated.Value(0))
   ).current;
@@ -2210,11 +2271,12 @@ export function SpotlightViewer({
           }}
           onEnd={() => advance(1)}
         />
-      ) : mediaSrc ? (
-        <Image
-          source={{ uri: mediaSrc }}
-          style={viewerStyles.media}
-          resizeMode="cover"
+           ) : mediaSrc ? (
+        <SpotlightImage
+          key={mediaSrc}
+          uri={mediaSrc}
+          topInset={insets.top + 64}
+          bottomInset={footerH}
         />
       ) : (
         <View style={[viewerStyles.media, { backgroundColor: "#111" }]} />
@@ -2752,6 +2814,8 @@ export default function StatusScreen({
             ))}
           </Section>
         )}
+
+        <PromotedOnZuno token={token} />
 
         {artisans.length > 0 && (
           <Section title="Artisans available now" emoji="🟢">

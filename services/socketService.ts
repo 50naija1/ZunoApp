@@ -48,6 +48,14 @@ const typingCallbacks = new Set<(data: any) => void>();
 // NEW: Admin alert callbacks
 const adminAlertCallbacks = new Set<(alert: any) => void>();
 
+// ── Password reset (live approval) ──
+let resetRequestId: string | null = null;   // artisan's private waiting code
+let adminAuthToken: string | null = null;   // admin login token for the locked room
+const resetNewCallbacks      = new Set<(req: any) => void>();
+const resetResolvedCallbacks = new Set<(data: any) => void>();
+const resetApprovedCallbacks = new Set<() => void>();
+const resetRejectedCallbacks = new Set<() => void>();
+
 // ── NEW (Zuno Chat message-status spec): delivery-ack callbacks ──────────────
 // Fires when the OTHER party's client confirms it has a message we sent.
 // CLIENT SIDE IS READY. This will never fire until the server relays it —
@@ -197,6 +205,8 @@ export const socketService = {
       pingTimeout:          60000,
       pingInterval:         25000,
     });
+
+    this._attachResetListeners();
 
     socket.on("connect", () => {
       console.log("[Socket] Connected:", socket?.id);
@@ -485,6 +495,55 @@ export const socketService = {
     if (socket && socket.connected) {
       socket.emit("job_room", String(jobId));
     }
+  },
+
+    // ── Password reset ──────────────────────────────────────────────
+  _attachResetListeners() {
+    if (!socket) return;
+    socket.on("connect", () => {
+      if (resetRequestId) socket?.emit("reset_wait", resetRequestId);
+      if (adminAuthToken) socket?.emit("admin_auth", adminAuthToken);
+    });
+    socket.on("reset:new",      (r: any) => resetNewCallbacks.forEach(cb => cb(r)));
+    socket.on("reset:resolved", (d: any) => resetResolvedCallbacks.forEach(cb => cb(d)));
+    socket.on("reset:approved", () => resetApprovedCallbacks.forEach(cb => cb()));
+    socket.on("reset:rejected", () => resetRejectedCallbacks.forEach(cb => cb()));
+  },
+
+  // Admin: join the locked room so reset requests arrive live
+  authAdmin(token: string) {
+    adminAuthToken = token;
+    if (!socket) this._startSocket();
+    if (socket && socket.connected) socket.emit("admin_auth", token);
+  },
+
+  // Artisan (logged out): wait for the admin's decision
+  waitForReset(requestId: string) {
+    resetRequestId = requestId;
+    if (!socket) this._startSocket();
+    if (socket && socket.connected) socket.emit("reset_wait", requestId);
+  },
+
+  stopWaitingForReset() {
+    resetRequestId = null;
+    if (!currentId && !currentAdminId && !currentGuestId) this._teardown();
+  },
+
+  onResetNew(cb: (req: any) => void): () => void {
+    resetNewCallbacks.add(cb);
+    return () => resetNewCallbacks.delete(cb);
+  },
+  onResetResolved(cb: (data: any) => void): () => void {
+    resetResolvedCallbacks.add(cb);
+    return () => resetResolvedCallbacks.delete(cb);
+  },
+  onResetApproved(cb: () => void): () => void {
+    resetApprovedCallbacks.add(cb);
+    return () => resetApprovedCallbacks.delete(cb);
+  },
+  onResetRejected(cb: () => void): () => void {
+    resetRejectedCallbacks.add(cb);
+    return () => resetRejectedCallbacks.delete(cb);
   },
 
   isConnected(): boolean {

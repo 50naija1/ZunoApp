@@ -1,46 +1,31 @@
 // app/support-chat.tsx
 //
-// FIXED VERSION — changes from broken version:
+// Customer / guest Help chat. Everything that worked before is unchanged:
+// send, voice notes, polling, keyboard fix, optimistic messages, back arrow,
+// delete own message, clear chat.
 //
-// 1. SEND BUTTON: Was broken because the old screen on device didn't match
-//    this code. Now adds optimistic message display so user sees their
-//    message immediately while backend confirms, plus explicit error toast.
+// NEW in this version:
+// PHOTOS, VIDEOS AND VOICE NOTES: send evidence to support with the paperclip
+// (gallery or camera) or the mic. Support replies with photos / voice show in the chat.
 //
-// 2. MIC / VOICE RECORDING: Uses expo-audio (same library as the rest of
-//    the app — GuestMessagesScreen, ZunoAIChat, status.tsx — instead of
-//    expo-av, which isn't installed in this project).
-//    Tap mic → records. Tap stop → uploads to /api/customer-care/guest-send-voice
-//    → sends as message.
+// LIVE STATUS: under "Zuno Support" it shows a green "Online" when support has
+// this chat open, and "typing..." while support is typing. The customer's own
+// online / typing status is sent to the server so the admin sees it too.
 //
-// 3. SESSION DEBUG: Added console logging so if token is missing/expired
-//    you can see it clearly. Also handles the case where guest session
-//    token exists but is expired (401 from backend).
-//
-// 4. SUBTITLE FIX: Header now shows correct subtitle matching your design.
-//
-// 5. KEYBOARD FIX: KeyboardAvoidingView now comes from
-//    react-native-keyboard-controller instead of react-native, and no
-//    longer passes `undefined` as the Android behavior (which meant the
-//    composer never moved at all on Android). Padding also now drops its
-//    extra nav-bar clearance once the keyboard is visible, matching the
-//    same fix already applied to the other chat screens.
-//
-// 6. AUDIO LIBRARY FIX (this pass): expo-av isn't installed anywhere in
-//    this project (bundler error: "Unable to resolve expo-av") — the rest
-//    of the app uses expo-audio instead. Recording logic rewritten to use
-//    useAudioRecorder / AudioModule / RecordingPresets, matching
-//    GuestMessagesScreen.tsx exactly.
-//
-// Backend endpoints used (all existing or new in customerCare.js):
-//   POST /api/customer-care/guest-start        (existing)
-//   GET  /api/customer-care/guest-messages/:id (existing)
-//   POST /api/customer-care/guest-send         (existing)
-//   POST /api/customer-care/guest-send-voice   (NEW — added to customerCare.js)
+// Backend endpoints used:
+//   POST   /api/customer-care/guest-start
+//   GET    /api/customer-care/guest-chat/:id
+//   POST   /api/customer-care/guest-send
+//   POST   /api/customer-care/guest-send-voice
+//   DELETE /api/customer-care/guest-message/:public_id
+//   POST   /api/customer-care/guest-clear
+//   POST   /api/customer-care/guest-presence        (NEW)
 
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { AudioModule, RecordingPresets, useAudioRecorder } from "expo-audio";
-import { useRouter } from "expo-router";
+import { AudioModule, RecordingPresets, useAudioPlayer, useAudioPlayerStatus, useAudioRecorder } from "expo-audio";
+import * as ImagePicker from "expo-image-picker";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -48,8 +33,12 @@ import {
   Animated,
   Easing,
   FlatList,
+  Image,
   Keyboard,
+  Linking,
+  Modal,
   Platform,
+  Pressable,
   StatusBar,
   StyleSheet,
   Text,
@@ -61,6 +50,7 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 const API = "https://zuno.ng/api";
+const ORIGIN = "https://zuno.ng";
 const SESSION_KEY = "zuno_guest_session";
 const DASHBOARD_ROUTE = "/dashboard";
 
@@ -75,6 +65,52 @@ type SupportMessage = {
 };
 
 type SendState = "idle" | "sending" | "failed";
+
+function fmtSecs(n: number) {
+  const s2 = Math.max(0, Math.floor(n));
+  return Math.floor(s2 / 60) + ":" + String(s2 % 60).padStart(2, "0");
+}
+
+// Voice note player inside a bubble (play / pause + progress)
+function VoiceBubble({ url, isMe, body }: { url: string; isMe: boolean; body: string }) {
+  const player = useAudioPlayer({ uri: url });
+  const status = useAudioPlayerStatus(player);
+  const total = status.duration || 0;
+  const cur = status.currentTime || 0;
+  const fromBody = (body.match(/\((\d+:\d{2})\)/) || [])[1];
+
+  useEffect(() => {
+    if (status.didJustFinish) player.seekTo(0);
+  }, [status.didJustFinish]);
+
+  const toggle = () => {
+    if (status.playing) player.pause();
+    else player.play();
+  };
+
+  const pct = total > 0 ? Math.min(1, cur / total) : 0;
+  const label = status.playing || cur > 0
+    ? fmtSecs(cur)
+    : total > 0 ? fmtSecs(total) : fromBody || "Voice";
+
+  return (
+    <View style={st.vRow}>
+      <TouchableOpacity
+        onPress={toggle}
+        activeOpacity={0.8}
+        style={[st.vPlay, isMe && { backgroundColor: "rgba(255,255,255,0.25)" }]}
+      >
+        <Ionicons name={status.playing ? "pause" : "play"} size={18} color="#fff" />
+      </TouchableOpacity>
+      <View style={{ flex: 1 }}>
+        <View style={[st.vTrack, isMe && { backgroundColor: "rgba(255,255,255,0.3)" }]}>
+          <View style={[st.vFill, { width: `${pct * 100}%` as any }, isMe && { backgroundColor: "#fff" }]} />
+        </View>
+        <Text style={[st.vTime, isMe && { color: "rgba(255,255,255,0.8)" }]}>{label}</Text>
+      </View>
+    </View>
+  );
+}
 
 export default function SupportChatScreen() {
   const insets = useSafeAreaInsets();
@@ -91,6 +127,18 @@ export default function SupportChatScreen() {
   const [sendState, setSendState] = useState<SendState>("idle");
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const listRef = useRef<FlatList>(null);
+
+  // Photos / videos
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [viewerUrl, setViewerUrl] = useState<string | null>(null);
+  const [recSecs, setRecSecs] = useState(0);
+
+  // ── Live status of Zuno Support ────────────────────────────────────────
+  const [adminPresence, setAdminPresence] = useState<"typing" | "online" | null>(null);
+  const typedAt = useRef(0);
+  const lastPing = useRef(0);
+  const inputTextRef = useRef("");
 
   // ── Voice recording state ──────────────────────────────────────────────
   const [isRecording, setIsRecording] = useState(false);
@@ -115,14 +163,9 @@ export default function SupportChatScreen() {
     pulseAnim.setValue(1);
   };
 
+  // Back arrow: always the dashboard, never the welcome page.
   const goBack = useCallback(() => {
-    try {
-      // @ts-ignore
-      if (router.canGoBack && router.canGoBack()) router.back();
-      else router.replace(DASHBOARD_ROUTE);
-    } catch {
-      router.replace(DASHBOARD_ROUTE);
-    }
+    router.replace(DASHBOARD_ROUTE as any);
   }, [router]);
 
   // ── Keyboard visibility tracking (for the composer padding fix) ────────
@@ -144,7 +187,7 @@ export default function SupportChatScreen() {
 
         if (!stored) {
           console.warn("[SupportChat] No session — redirecting to dashboard");
-          router.replace(DASHBOARD_ROUTE);
+          router.replace(DASHBOARD_ROUTE as any);
           return;
         }
 
@@ -154,7 +197,7 @@ export default function SupportChatScreen() {
 
         if (!token) {
           console.warn("[SupportChat] Token missing in session object");
-          router.replace(DASHBOARD_ROUTE);
+          router.replace(DASHBOARD_ROUTE as any);
           return;
         }
 
@@ -173,7 +216,7 @@ export default function SupportChatScreen() {
         if (res.status === 401) {
           console.warn("[SupportChat] Token expired — clearing session");
           await AsyncStorage.removeItem(SESSION_KEY);
-          router.replace(DASHBOARD_ROUTE);
+          router.replace(DASHBOARD_ROUTE as any);
           return;
         }
 
@@ -202,7 +245,7 @@ export default function SupportChatScreen() {
     if (!conversationId || !sessionToken) return;
     try {
       const res = await fetch(
-        `${API}/customer-care/guest-messages/${conversationId}`,
+       `${API}/customer-care/guest-chat/${conversationId}`,
         { headers: { Authorization: `Bearer ${sessionToken}` } }
       );
       const data = await res.json();
@@ -227,6 +270,103 @@ export default function SupportChatScreen() {
       setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 60);
     }
   }, [messages.length]);
+
+  // ── Live status: tell the server we are here, read whether support is ───
+  useEffect(() => { inputTextRef.current = input; }, [input]);
+
+  const pingPresence = useCallback(async () => {
+    if (!conversationId || !sessionToken) return;
+    lastPing.current = Date.now();
+    const typing = Date.now() - typedAt.current < 4000 && inputTextRef.current.trim().length > 0;
+    try {
+      const res = await fetch(`${API}/customer-care/guest-presence`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ conversation_id: conversationId, typing }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setAdminPresence(data.typing ? "typing" : data.online ? "online" : null);
+      }
+    } catch {}
+  }, [conversationId, sessionToken]);
+
+  // Runs only while this screen is the one on display.
+  useFocusEffect(
+    useCallback(() => {
+      if (!conversationId || !sessionToken) return;
+      pingPresence();
+      const iv = setInterval(pingPresence, 2500);
+      return () => {
+        clearInterval(iv);
+        setAdminPresence(null);
+      };
+    }, [conversationId, sessionToken, pingPresence])
+  );
+
+  // ── Delete one of my own messages ───────────────────────────────────────
+  const deleteMessage = (item: SupportMessage) => {
+    if (item.sender_type !== "guest" || item.public_id.startsWith("optimistic_")) return;
+    Alert.alert("Delete message?", "This message will be removed from your chat.", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: async () => {
+          try {
+            const res = await fetch(
+              `${API}/customer-care/guest-message/${item.public_id}?conversation_id=${conversationId}`,
+              { method: "DELETE", headers: { Authorization: `Bearer ${sessionToken}` } }
+            );
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success) {
+              setMessages(prev => prev.filter(m => m.public_id !== item.public_id));
+            } else {
+              Alert.alert("Could not delete", data.message || "Please try again.");
+            }
+          } catch {
+            Alert.alert("Could not delete", "Check your connection and try again.");
+          }
+        },
+      },
+    ]);
+  };
+
+  // ── Clear the whole chat (from my view) ─────────────────────────────────
+  const clearChat = () => {
+    if (messages.length === 0) return;
+    Alert.alert(
+      "Clear chat?",
+      "This clears the chat from your phone. Zuno support may keep a record of your enquiry.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Clear",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              const res = await fetch(`${API}/customer-care/guest-clear`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${sessionToken}`,
+                },
+                body: JSON.stringify({ conversation_id: conversationId }),
+              });
+              const data = await res.json().catch(() => ({}));
+              if (res.ok && data.success) setMessages([]);
+              else Alert.alert("Could not clear chat", data.message || "Please try again.");
+            } catch {
+              Alert.alert("Could not clear chat", "Check your connection and try again.");
+            }
+          },
+        },
+      ]
+    );
+  };
 
   // ── Send text message ───────────────────────────────────────────────────
   const send = async () => {
@@ -280,7 +420,63 @@ export default function SupportChatScreen() {
     if (sendState === "failed") setSendState("idle");
   };
 
+  // ── Photos and videos ───────────────────────────────────────────────────
+  const uploadMedia = async (file: { uri: string; type: string; name: string }) => {
+    if (!conversationId || !sessionToken) return;
+    setUploadingMedia(true);
+    try {
+      const fd = new FormData();
+      fd.append("conversation_id", String(conversationId));
+      fd.append("media", file as any);
+      const res = await fetch(`${API}/customer-care/guest-send-media`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sessionToken}` },
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (data.message) setMessages(prev => [...prev, data.message]);
+        fetchMessages(true);
+      } else {
+        Alert.alert("Not sent", data.message || `Error ${res.status}. Photos and videos must be under 20 MB.`);
+      }
+    } catch {
+      Alert.alert("Not sent", "Network error. Check your connection and try again.");
+    }
+    setUploadingMedia(false);
+  };
+
+  const pickMedia = async (camera: boolean) => {
+    setAttachOpen(false);
+    await new Promise(r => setTimeout(r, 250));
+    try {
+      const perm = camera
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert("Permission needed", camera ? "Allow camera access in your phone settings." : "Allow photo access in your phone settings.");
+        return;
+      }
+      const opts: ImagePicker.ImagePickerOptions = { mediaTypes: ["images", "videos"], quality: 0.8, videoMaxDuration: 120 };
+      const result = camera ? await ImagePicker.launchCameraAsync(opts) : await ImagePicker.launchImageLibraryAsync(opts);
+      if (result.canceled || !result.assets || !result.assets.length) return;
+      const a = result.assets[0];
+      const isVideo = a.type === "video";
+      const mime = a.mimeType || (isVideo ? "video/mp4" : "image/jpeg");
+      const ext = (mime.split("/")[1] || (isVideo ? "mp4" : "jpg")).replace("quicktime", "mov");
+      await uploadMedia({ uri: a.uri, type: mime, name: a.fileName || `${isVideo ? "video" : "photo"}_${Date.now()}.${ext}` });
+    } catch {
+      Alert.alert("Could not open", "Please try again.");
+    }
+  };
+
   // ── Voice recording ─────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!isRecording) return;
+    const iv = setInterval(() => setRecSecs(Math.floor((Date.now() - recordStartRef.current) / 1000)), 500);
+    return () => clearInterval(iv);
+  }, [isRecording]);
+
   const startRecording = async () => {
     try {
       const status = await AudioModule.requestRecordingPermissionsAsync();
@@ -295,6 +491,7 @@ export default function SupportChatScreen() {
       await audioRecorder.prepareToRecordAsync();
       audioRecorder.record();
       recordStartRef.current = Date.now();
+      setRecSecs(0);
       setIsRecording(true);
       startPulse();
     } catch (e) {
@@ -327,6 +524,7 @@ export default function SupportChatScreen() {
       // Upload voice note
       const formData = new FormData();
       formData.append("conversation_id", String(conversationId));
+      formData.append("duration_secs", String(Math.round(heldMs / 1000)));
       formData.append("voice", {
         uri,
         type: "audio/m4a",
@@ -367,11 +565,36 @@ export default function SupportChatScreen() {
     const isMe = item.sender_type === "guest";
     const isVoice = item.message_type === "voice" || item.message_type === "audio";
     const isOptimistic = item.public_id?.startsWith("optimistic_");
+    const mType = item.message_type || "text";
+    const mUrl = item.media_url ? ORIGIN + item.media_url : "";
 
     return (
       <View style={[st.bubbleRow, isMe && st.bubbleRowMe]}>
-        <View style={[st.bubble, isMe ? st.bubbleMe : st.bubbleThem]}>
-          {isVoice ? (
+        <TouchableOpacity
+          activeOpacity={0.85}
+          delayLongPress={350}
+          onPress={() => {
+            if (mType === "image" && mUrl) setViewerUrl(mUrl);
+            else if (mType === "video" && mUrl) Linking.openURL(mUrl).catch(() => {});
+          }}
+          onLongPress={() => isMe && !isOptimistic && deleteMessage(item)}
+          style={[st.bubble, isMe ? st.bubbleMe : st.bubbleThem]}
+        >
+          {isVoice && mUrl ? (
+            <VoiceBubble url={mUrl} isMe={isMe} body={item.message_body || ""} />
+          ) : mType === "image" && mUrl ? (
+            <Image source={{ uri: mUrl }} style={st.photo} resizeMode="cover" />
+          ) : mType === "video" && mUrl ? (
+            <View style={st.videoCard}>
+              <View style={[st.vPlay, isMe && { backgroundColor: "rgba(255,255,255,0.25)" }]}>
+                <Ionicons name="play" size={18} color="#fff" />
+              </View>
+              <View>
+                <Text style={[st.bubbleTxt, isMe && st.bubbleTxtMe, { fontWeight: "700" }]}>Video</Text>
+                <Text style={[st.vTime, isMe && { color: "rgba(255,255,255,0.8)" }]}>Tap to play</Text>
+              </View>
+            </View>
+          ) : isVoice ? (
             <View style={st.voiceBubble}>
               <Ionicons name="mic" size={15} color={isMe ? "#fff" : "#f97316"} />
               <Text style={[st.bubbleTxt, isMe && st.bubbleTxtMe]}> Voice message</Text>
@@ -382,13 +605,13 @@ export default function SupportChatScreen() {
           {isOptimistic && (
             <Text style={st.sendingLabel}>Sending...</Text>
           )}
-        </View>
+        </TouchableOpacity>
       </View>
     );
   };
 
   const hasText = input.trim().length > 0;
-  const isBusy = sendState === "sending" || isUploadingVoice;
+  const isBusy = sendState === "sending" || isUploadingVoice || uploadingMedia;
 
   // ── Render ──────────────────────────────────────────────────────────────
   return (
@@ -410,10 +633,24 @@ export default function SupportChatScreen() {
           </View>
           <View>
             <Text style={st.headerTitle}>Zuno Support</Text>
-            <Text style={st.headerSub}>A real team member will respond</Text>
+            {adminPresence ? (
+              <View style={st.liveRow}>
+                <View style={st.liveDot} />
+                <Text style={st.liveTxt}>{adminPresence === "typing" ? "typing..." : "Online"}</Text>
+              </View>
+            ) : (
+              <Text style={st.headerSub}>A real team member will respond</Text>
+            )}
           </View>
         </View>
-        <View style={{ width: 34 }} />
+        <TouchableOpacity
+          onPress={clearChat}
+          style={st.headerBtn}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          accessibilityLabel="Clear chat"
+        >
+          <Ionicons name="trash-outline" size={19} color="#fff" />
+        </TouchableOpacity>
       </View>
 
       {/* Body */}
@@ -465,7 +702,7 @@ export default function SupportChatScreen() {
           {isRecording && (
             <View style={st.recordingBar}>
               <Animated.View style={[st.recordingDot, { transform: [{ scale: pulseAnim }] }]} />
-              <Text style={st.recordingTxt}>Recording... tap ✕ to cancel or ✓ to send</Text>
+              <Text style={st.recordingTxt}>Recording {fmtSecs(recSecs)}  ·  ✕ cancel  ✓ send</Text>
               <TouchableOpacity onPress={cancelRecording} style={st.recordingCancel}>
                 <Ionicons name="close-circle" size={26} color="#ef4444" />
               </TouchableOpacity>
@@ -478,12 +715,29 @@ export default function SupportChatScreen() {
           {/* Composer */}
           <View style={[st.composerWrap, { paddingBottom: keyboardVisible ? 12 : Math.max(insets.bottom, 12) }]}>
             <View style={st.composerPill}>
+              <TouchableOpacity
+                style={st.attachBtn}
+                onPress={() => setAttachOpen(true)}
+                disabled={isBusy || isRecording}
+                activeOpacity={0.7}
+              >
+                {uploadingMedia ? (
+                  <ActivityIndicator size="small" color="#f97316" />
+                ) : (
+                  <Ionicons name="attach" size={24} color={isBusy || isRecording ? "#555" : "#a8a5a0"} />
+                )}
+              </TouchableOpacity>
               <TextInput
                 style={st.input}
                 placeholder="Type a message..."
                 placeholderTextColor="#666"
                 value={input}
-                onChangeText={setInput}
+                onChangeText={(v) => {
+                  setInput(v);
+                  inputTextRef.current = v;
+                  typedAt.current = Date.now();
+                  if (Date.now() - lastPing.current > 1500) pingPresence();
+                }}
                 onSubmitEditing={send}
                 returnKeyType="send"
                 multiline
@@ -526,6 +780,42 @@ export default function SupportChatScreen() {
           </View>
         </KeyboardAvoidingView>
       )}
+
+      {/* Attach: photo / video */}
+      <Modal visible={attachOpen} transparent animationType="slide" statusBarTranslucent onRequestClose={() => setAttachOpen(false)}>
+        <Pressable style={st.backdrop} onPress={() => setAttachOpen(false)} />
+        <View style={[st.sheet, { paddingBottom: Math.max(insets.bottom, 12) + 6 }]}>
+          <View style={st.sheetHandle} />
+          <Text style={st.sheetTitle}>Send a photo or video</Text>
+          <Text style={st.sheetSub}>Show support what happened. Photos and videos help us judge fairly.</Text>
+          <TouchableOpacity style={st.sheetRow} activeOpacity={0.6} onPress={() => pickMedia(false)}>
+            <Ionicons name="images-outline" size={22} color="#f2f2f2" />
+            <Text style={st.sheetRowTxt}>Photo or video from gallery</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={st.sheetRow} activeOpacity={0.6} onPress={() => pickMedia(true)}>
+            <Ionicons name="camera-outline" size={22} color="#f2f2f2" />
+            <Text style={st.sheetRowTxt}>Take a photo or video</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={st.sheetRow} activeOpacity={0.6} onPress={() => setAttachOpen(false)}>
+            <Ionicons name="close-outline" size={22} color="#9a9a9a" />
+            <Text style={[st.sheetRowTxt, { color: "#9a9a9a" }]}>Cancel</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
+
+      {/* Full-screen photo viewer */}
+      <Modal visible={!!viewerUrl} transparent animationType="fade" statusBarTranslucent onRequestClose={() => setViewerUrl(null)}>
+        <View style={st.viewer}>
+          {viewerUrl ? <Image source={{ uri: viewerUrl }} style={st.viewerImg} resizeMode="contain" /> : null}
+          <TouchableOpacity
+            style={[st.viewerClose, { top: insets.top + 12 }]}
+            onPress={() => setViewerUrl(null)}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons name="close" size={24} color="#fff" />
+          </TouchableOpacity>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -556,6 +846,9 @@ const st = StyleSheet.create({
   },
   headerTitle: { color: "#fff", fontSize: 15.5, fontWeight: "800" },
   headerSub: { color: "#7a7a7a", fontSize: 11.5, marginTop: 1 },
+  liveRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 1 },
+  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: "#22c55e" },
+  liveTxt: { color: "#22c55e", fontSize: 11.5, fontWeight: "700" },
 
   center: { flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 30, gap: 8 },
   loadingTxt: { color: "#666", fontSize: 13, marginTop: 8 },
@@ -625,4 +918,33 @@ const st = StyleSheet.create({
     backgroundColor: "#2a2a2a", alignItems: "center", justifyContent: "center",
   },
   micBtnDim: { backgroundColor: "#1a1a1a" },
+
+  // photos, videos, voice player
+  photo: { width: 220, height: 180, borderRadius: 12 },
+  videoCard: { flexDirection: "row", alignItems: "center", gap: 10, minWidth: 150 },
+  vRow: { flexDirection: "row", alignItems: "center", gap: 10, minWidth: 200 },
+  vPlay: { width: 36, height: 36, borderRadius: 18, backgroundColor: "#f97316", alignItems: "center", justifyContent: "center" },
+  vTrack: { height: 4, borderRadius: 2, backgroundColor: "#333", overflow: "hidden" },
+  vFill: { height: 4, borderRadius: 2, backgroundColor: "#f97316" },
+  vTime: { color: "#8f8c86", fontSize: 11, marginTop: 4 },
+  attachBtn: { width: 36, height: 40, alignItems: "center", justifyContent: "center", marginLeft: -8 },
+
+  backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.7)" },
+  sheet: {
+    position: "absolute", left: 0, right: 0, bottom: 0,
+    backgroundColor: "#141414", borderTopLeftRadius: 24, borderTopRightRadius: 24,
+    borderWidth: 1, borderColor: "#242424", paddingHorizontal: 18, paddingTop: 10,
+  },
+  sheetHandle: { alignSelf: "center", width: 40, height: 4, borderRadius: 2, backgroundColor: "#3a3a3c", marginBottom: 12 },
+  sheetTitle: { color: "#fff", fontSize: 17, fontWeight: "800" },
+  sheetSub: { color: "#8f8c86", fontSize: 12.5, lineHeight: 18, marginTop: 4, marginBottom: 8 },
+  sheetRow: { flexDirection: "row", alignItems: "center", gap: 16, height: 52 },
+  sheetRowTxt: { color: "#f2f2f2", fontSize: 15.5 },
+
+  viewer: { flex: 1, backgroundColor: "#000", alignItems: "center", justifyContent: "center" },
+  viewerImg: { width: "100%", height: "100%" },
+  viewerClose: {
+    position: "absolute", right: 16, width: 40, height: 40, borderRadius: 20,
+    backgroundColor: "rgba(0,0,0,0.6)", alignItems: "center", justifyContent: "center",
+  },
 });

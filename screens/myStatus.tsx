@@ -5,14 +5,14 @@ import { Image } from "expo-image";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-    ActivityIndicator, Alert, FlatList, Modal, RefreshControl,
-    StatusBar, StyleSheet, Text, TouchableOpacity, View,
+  ActivityIndicator, Alert, FlatList, Modal, RefreshControl,
+  StatusBar, StyleSheet, Text, TouchableOpacity, View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
-    authedFetch, CLR, deleteStatus, mediaUrl, setStatusAuthToken,
-    StatusViewer,
-    type StatusGroup, type StatusItem,
+  authedFetch, CLR, deleteStatus, mediaUrl, setStatusAuthToken,
+  StatusViewer,
+  type StatusGroup, type StatusItem,
 } from "./status";
 
 type MyStatus = {
@@ -173,9 +173,24 @@ export default function MyStatusScreen({
           <Text style={[st.left, left <= 0 && { color: "#f87171" }]}>
             Active · {formatLeft(left)}
           </Text>
-          <TouchableOpacity style={st.insightsBtn} onPress={() => openInsights(item.id)}>
-            <Text style={st.insightsTxt}>Insights</Text>
-          </TouchableOpacity>
+                   <View style={st.btnRow}>
+            <TouchableOpacity style={[st.insightsBtn, { marginTop: 0 }]} onPress={() => openInsights(item.id)}>
+              <Text style={st.insightsTxt}>Insights</Text>
+            </TouchableOpacity>
+            {item.type !== "text" && left > 0 && (
+              <TouchableOpacity
+                style={st.boostBtn}
+                onPress={() =>
+                  router.push({
+                   pathname: "/my-promotions",
+                    params: { status_id: String(item.id), thumb: uri || "" },
+                  })
+                }
+              >
+                <Text style={st.boostTxt}>Boost</Text>
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
 
         <TouchableOpacity
@@ -195,7 +210,14 @@ export default function MyStatusScreen({
         <TouchableOpacity onPress={onClose} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
           <Ionicons name="arrow-back" size={24} color="#fff" />
         </TouchableOpacity>
-        <Text style={st.title}>My Status</Text>
+         <Text style={st.title}>My Status</Text>
+        <View style={{ flex: 1 }} />
+        <TouchableOpacity
+          onPress={() => router.push("/my-promotions")}
+          style={{ borderWidth: 1, borderColor: CLR.orange, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 5 }}
+        >
+          <Text style={{ color: CLR.orange, fontWeight: "800", fontSize: 12 }}>Promotions</Text>
+        </TouchableOpacity>
       </View>
 
       {loading ? (
@@ -295,6 +317,9 @@ const st = StyleSheet.create({
   left: { color: CLR.green, fontSize: 12, fontWeight: "700", marginTop: 8 },
   insightsBtn: { alignSelf: "flex-start", marginTop: 10, borderWidth: 1, borderColor: CLR.orange, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 5 },
   insightsTxt: { color: CLR.orange, fontWeight: "800", fontSize: 12 },
+   btnRow: { flexDirection: "row", gap: 8, marginTop: 10 },
+  boostBtn: { backgroundColor: CLR.orange, borderRadius: 14, paddingHorizontal: 16, paddingVertical: 5 },
+  boostTxt: { color: "#fff", fontWeight: "800", fontSize: 12 },
   emptyTitle: { color: CLR.text, fontSize: 16, fontWeight: "800", textAlign: "center" },
   emptySub: { color: CLR.grey2, fontSize: 13, textAlign: "center", lineHeight: 19 },
 });

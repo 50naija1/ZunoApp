@@ -3,6 +3,7 @@ import { useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Animated,
   Linking,
   Modal,
@@ -16,8 +17,10 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import RatingPopup from "../../components/RatingPopup";
 import { useAuth } from "../../services/context";
 import { socketService } from "../../services/socketService";
+import { useRatingPrompt } from "../../services/useRatingPrompt";
 
 const API = "https://zuno.ng/api";
 
@@ -356,6 +359,7 @@ function JobDetailsModal({ visible, job, onClose }: {
 export default function JobsScreen() {
   const { artisanToken, artisanData, refreshArtisanData } = useAuth();
   const router = useRouter();
+  const rating = useRatingPrompt("artisan", artisanToken);
 
   const [jobs,         setJobs]         = useState<any[]>([]);
   const [loading,      setLoading]      = useState(true);
@@ -435,6 +439,11 @@ export default function JobsScreen() {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
       });
+
+        if (res.ok && data.success && data.rating_request) {
+        rating.openFromCompletion({ ...data.rating_request, show_now: true });
+      }
+
       const data = await res.json();
       if (res.ok) {
         // Set as active job
@@ -445,6 +454,48 @@ export default function JobsScreen() {
       }
     } catch {}
     setAccepting(null);
+  };
+
+    // ── Job progress (tracking stage) ─────────────────────────────────────────
+  const [stageBusy, setStageBusy] = useState<string | null>(null);
+
+  const STAGE_NEXT: Record<string, { stage: string; label: string }[]> = {
+    accepted:          [{ stage: "on_the_way", label: "🚗 On the way" }],
+    on_the_way:        [{ stage: "arrived", label: "📍 Arrived" }],
+    arrived:           [{ stage: "working", label: "🔧 Start work" }],
+    working:           [{ stage: "getting_materials", label: "🧰 Getting materials" }],
+    getting_materials: [{ stage: "returning", label: "↩️ Returning" }],
+    returning:         [{ stage: "working", label: "🔧 Back to work" }],
+  };
+
+  const STAGE_TEXT: Record<string, string> = {
+    accepted: "Accepted",
+    on_the_way: "On the way",
+    arrived: "Arrived",
+    working: "Working",
+    getting_materials: "Getting materials",
+    returning: "Returning",
+  };
+
+  const updateStage = async (jobId: string, stage: string) => {
+    if (!artisanToken || stageBusy) return;
+    setStageBusy(jobId);
+    try {
+      const res  = await fetch(`${API}/jobs/stage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
+        body: JSON.stringify({ job_id: jobId, stage }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setJobs(prev => prev.map(j => String(j.id) === String(jobId) ? { ...j, tracking_stage: stage } : j));
+      } else {
+        Alert.alert("Could not update", data.message || "Please try again.");
+      }
+    } catch {
+      Alert.alert("Could not update", "Check your internet connection and try again.");
+    }
+    setStageBusy(null);
   };
 
   // ── Complete Job (UNCHANGED LOGIC — do not modify) ────────────────────────
@@ -554,6 +605,16 @@ export default function JobsScreen() {
       <StatusBar barStyle="light-content" backgroundColor="#f97316" />
 
       {/* Modals */}
+       <RatingPopup
+        visible={!!rating.current}
+        item={rating.current}
+        raterRole="artisan"
+        submitting={rating.submitting}
+        success={rating.success}
+        error={rating.error}
+        onClose={rating.dismiss}
+        onSubmit={rating.submit}
+      />
       <CompleteJobModal
         visible={completeModal.visible}
         jobTitle={completeModal.jobTitle}
@@ -706,6 +767,25 @@ export default function JobsScreen() {
                           {!!job.budget && <Text style={s.metaBudget}>₦{Number(job.budget).toLocaleString()}</Text>}
                         </View>
                         <Text style={s.jobTime}>{job.created_at || "Just now"}</Text>
+
+                                                {/* Job progress — one allowed next step at a time */}
+                        <View style={{ marginBottom: 10 }}>
+                          <Text style={s.completeToggleSub}>
+                            Job progress: {STAGE_TEXT[job.tracking_stage || "accepted"] || "Accepted"}
+                          </Text>
+                          {(STAGE_NEXT[job.tracking_stage || "accepted"] || []).map(n => (
+                            <TouchableOpacity
+                              key={n.stage}
+                              style={[s.acceptBtn, { marginTop: 8 }, stageBusy === String(job.id) && { opacity: 0.6 }]}
+                              onPress={() => updateStage(String(job.id), n.stage)}
+                              disabled={stageBusy === String(job.id)}
+                              activeOpacity={0.85}>
+                              {stageBusy === String(job.id)
+                                ? <ActivityIndicator color="#fff" />
+                                : <Text style={s.acceptBtnTxt}>{n.label}</Text>}
+                            </TouchableOpacity>
+                          ))}
+                        </View>
 
                         {/* Complete Toggle Row — EXACT same logic/handlers as before */}
                         <View style={s.completeToggleRow}>

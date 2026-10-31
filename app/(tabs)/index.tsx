@@ -5,12 +5,14 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
+  BackHandler,
   Dimensions,
   FlatList,
   Image,
   Keyboard,
   Linking,
   Modal,
+  Pressable,
   ScrollView,
   StatusBar,
   StyleSheet,
@@ -215,6 +217,78 @@ function Stars({ rating }: { rating: number }) {
         <Ionicons key={i} name={i <= Math.round(rating) ? "star" : "star-outline"} size={13} color={C.amber} />
       ))}
     </View>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ─── CUSTOMER CHECKPOINT — role clarification popup ──────────────────────────
+// Shown ONLY after tapping "Post a Job Now". It is a lightweight, non-modal
+// card anchored just above that button (tail points down at it). It is NOT a
+// <Modal>, so "Join as Artisan" stays visible and tappable the whole time.
+//   • "Continue as a Customer" → closes popup, runs the EXISTING customer flow
+//   • X / tap outside / Android Back / scroll → closes popup, stays on Home
+//   • "Join as Artisan" → closes popup, runs the EXISTING artisan flow
+// ─────────────────────────────────────────────────────────────────────────────
+function CustomerCheckpoint({ bottom, onContinue, onClose }: {
+  bottom: number; onContinue: () => void; onClose: () => void;
+}) {
+  const anim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.spring(anim, { toValue: 1, useNativeDriver: true, tension: 120, friction: 11 }).start();
+  }, []);
+
+  return (
+    <Animated.View
+      style={[
+        cp.wrap,
+        {
+          bottom,
+          opacity: anim,
+          transform: [
+            { translateY: anim.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }) },
+            { scale: anim.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1] }) },
+          ],
+        },
+      ]}>
+      <View style={cp.card}>
+        <TouchableOpacity
+          style={cp.closeBtn}
+          onPress={onClose}
+          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          accessibilityRole="button"
+          accessibilityLabel="Close">
+          <Ionicons name="close" size={20} color={C.orange} />
+        </TouchableOpacity>
+
+        <View style={cp.topRow}>
+          <View style={cp.iconCircle}>
+            <Ionicons name="person" size={20} color={C.orange} />
+          </View>
+          <View style={cp.topText}>
+            <Text style={cp.title}>This section is for customers only.</Text>
+            <Text style={cp.sub}>Request a service from a trusted artisan or professional.</Text>
+          </View>
+        </View>
+
+        <TouchableOpacity
+          style={cp.cta}
+          onPress={onContinue}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          accessibilityLabel="Continue as a Customer">
+          <Text style={cp.ctaTxt}>Continue as a Customer</Text>
+          <Ionicons name="chevron-forward" size={18} color={C.white} />
+        </TouchableOpacity>
+
+        <Text style={cp.note}>
+          Artisans should tap '<Text style={cp.noteStrong}>Join as Artisan</Text>' below.
+        </Text>
+      </View>
+
+      {/* Tail — points down at "Post a Job Now" */}
+      <View style={cp.tail} />
+    </Animated.View>
   );
 }
 
@@ -711,9 +785,21 @@ export default function HomeScreen() {
   // ── Customer phone-gate -> dashboard ──────────────────────────────────────
   const [showVerify, setShowVerify] = useState(false);
   const [checkingGuestSession, setCheckingGuestSession] = useState(true);
+  // True while a valid guest session exists. Keeps the splash up (instead of
+  // the welcome page) when Home regains focus via Back, so there is no flash.
+  const [hasGuestSession, setHasGuestSession] = useState(false);
 
   // ── Artisan phone-gate -> /artisan (register or login tab) ───────────────
   const [showArtisanVerify, setShowArtisanVerify] = useState(false);
+
+  // ── Customer role-clarification checkpoint ("Post a Job Now") ─────────────
+  // Hidden on load. Opens ONLY when "Post a Job Now" is tapped.
+  const [showCheckpoint, setShowCheckpoint] = useState(false);
+  // Layout measurements so the popup can anchor itself directly above the
+  // "Post a Job Now" button inside the hero (keeps every touch inside the
+  // parent's bounds, which Android requires for taps to register).
+  const [heroH,       setHeroH]       = useState(0);
+  const [postBtnTopY, setPostBtnTopY] = useState(0);
 
   // ── Stable callbacks (keep memoized cards from re-rendering) ──────────────
   const openArtisan   = useCallback((id: number) => setSelectedId(id), []);
@@ -724,6 +810,33 @@ export default function HomeScreen() {
   );
   const artisanKey = useCallback((a: any, i: number) => String(a.id ?? i), []);
 
+  // ── Checkpoint handlers ───────────────────────────────────────────────────
+  const openCheckpoint  = useCallback(() => setShowCheckpoint(true), []);
+  const closeCheckpoint = useCallback(() => setShowCheckpoint(false), []);
+
+  // "Continue as a Customer" → close popup, then the EXISTING customer flow
+  // (same openVerify the Post a Job button used before).
+  const continueAsCustomer = useCallback(() => {
+    setShowCheckpoint(false);
+    openVerify();
+  }, [openVerify]);
+
+  // "Join as Artisan" → dismiss popup if open, then the EXISTING artisan flow.
+  const joinAsArtisan = useCallback(() => {
+    setShowCheckpoint(false);
+    setShowJoinModal(true);
+  }, []);
+
+  // Android Back → close the popup first, never leave Home while it is open.
+  useEffect(() => {
+    if (!showCheckpoint) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      setShowCheckpoint(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [showCheckpoint]);
+
   useEffect(() => {
     if (!isLoadingAuth && artisanToken) router.replace("/artisan");
   }, [isLoadingAuth, artisanToken]);
@@ -733,21 +846,33 @@ export default function HomeScreen() {
   // that flow if an artisanToken is present, so the two redirects never race.
   // NOTE: we no longer flip checkingGuestSession back to true on every focus,
   // so returning to Home doesn't blank the screen or rebuild the scroll view.
+  // hasGuestSession keeps the splash showing (not the welcome page) while we
+  // redirect, so Back from Help / Status / Ask Zuno never flashes Home.
   useFocusEffect(
     useCallback(() => {
       if (isLoadingAuth) { setCheckingGuestSession(false); return; }
-      if (artisanToken) { setCheckingGuestSession(false); return; }
+      if (artisanToken) { router.replace("/artisan"); return; }
 
       (async () => {
         try {
           const stored = await AsyncStorage.getItem(SESSION_KEY);
-          if (!stored) { setCheckingGuestSession(false); return; }
+          if (!stored) {
+            setHasGuestSession(false);
+            setCheckingGuestSession(false);
+            return;
+          }
 
           const parsed = JSON.parse(stored);
+          if (parsed?.token && !(parsed.expires_at && new Date(parsed.expires_at) < new Date())) {
+            setHasGuestSession(true);
+            router.replace("/dashboard");
+            return;
+          }
           const token = parsed.token;
 
           if (parsed.expires_at && new Date(parsed.expires_at) < new Date()) {
             await AsyncStorage.removeItem(SESSION_KEY);
+            setHasGuestSession(false);
             setCheckingGuestSession(false);
             return;
           }
@@ -763,14 +888,18 @@ export default function HomeScreen() {
             const data = await res.json();
             if (data && data.authenticated === false) {
               await AsyncStorage.removeItem(SESSION_KEY);
+              setHasGuestSession(false);
               setCheckingGuestSession(false);
               return;
             }
+            setHasGuestSession(true);
             router.replace("/dashboard");
           } catch {
+            setHasGuestSession(false);
             setCheckingGuestSession(false);
           }
         } catch {
+          setHasGuestSession(false);
           setCheckingGuestSession(false);
         }
       })();
@@ -784,7 +913,7 @@ export default function HomeScreen() {
       .catch(() => {});
   }, []);
 
-  if (isLoadingAuth || checkingGuestSession) {
+  if (isLoadingAuth || checkingGuestSession || hasGuestSession) {
     return (
       <View style={{ flex: 1, backgroundColor: C.bg, alignItems: "center", justifyContent: "center" }}>
         <ActivityIndicator color={C.orange} size="large" />
@@ -814,7 +943,8 @@ export default function HomeScreen() {
         onClose={() => setShowVerify(false)}
         onVerified={() => {
           setShowVerify(false);
-          setTimeout(() => router.push("/dashboard"), 350);
+          setHasGuestSession(true);
+          setTimeout(() => router.replace("/dashboard"), 350);
         }}
       />
 
@@ -833,6 +963,7 @@ export default function HomeScreen() {
         contentContainerStyle={{ paddingBottom: 36 }}
         keyboardShouldPersistTaps="handled"
         scrollEventThrottle={16}
+        onScrollBeginDrag={showCheckpoint ? closeCheckpoint : undefined}
         overScrollMode="never">
 
         {/* ─── HERO — minimal welcome-gate style ─────────────────────────────
@@ -840,7 +971,17 @@ export default function HomeScreen() {
             sign-in link, trust badges footer. Deliberately lean — the
             website's ~12k indexed pages already do the discovery/trust job,
             this screen doesn't need to duplicate it. ─────────────────────── */}
-        <View style={s.hero}>
+        <View style={s.hero} onLayout={e => setHeroH(e.nativeEvent.layout.height)}>
+
+          {/* Outside-tap catcher. Sits BEHIND every hero child (first sibling),
+              so buttons — including "Join as Artisan" — stay fully tappable. */}
+          {showCheckpoint && (
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={closeCheckpoint}
+              accessible={false}
+            />
+          )}
 
           <View style={s.heroLogoSection}>
             <Text style={s.heroLogo}>Zuno</Text>
@@ -851,13 +992,19 @@ export default function HomeScreen() {
             <Ionicons name="chatbubble-ellipses" size={44} color={C.orange} />
           </View>
 
-          <TouchableOpacity style={s.heroPrimaryBtn} onPress={openVerify} activeOpacity={0.85}>
+          {/* CUSTOMER — now opens the role checkpoint instead of going straight in */}
+          <TouchableOpacity
+            style={s.heroPrimaryBtn}
+            onPress={openCheckpoint}
+            activeOpacity={0.85}
+            onLayout={e => setPostBtnTopY(e.nativeEvent.layout.y)}>
             <Ionicons name="briefcase" size={22} color={C.white} />
             <Text style={s.heroPrimaryBtnTxt}>Post a Job Now</Text>
             <Ionicons name="chevron-forward" size={22} color={C.white} />
           </TouchableOpacity>
 
-          <TouchableOpacity style={s.heroSecondaryBtn} onPress={() => setShowJoinModal(true)} activeOpacity={0.85}>
+          {/* ARTISAN — always visible and tappable; also dismisses the popup */}
+          <TouchableOpacity style={s.heroSecondaryBtn} onPress={joinAsArtisan} activeOpacity={0.85}>
             <MaterialCommunityIcons name="account-hard-hat" size={22} color={C.white} />
             <Text style={s.heroSecondaryBtnTxt}>Join as Artisan</Text>
             <Ionicons name="chevron-forward" size={22} color={C.white} />
@@ -893,6 +1040,16 @@ export default function HomeScreen() {
               <Text style={s.heroTrustSub}>Artisans</Text>
             </View>
           </View>
+
+          {/* Role-clarification popup — anchored above "Post a Job Now".
+              Rendered last so it paints above the chat icon it overlaps. */}
+          {showCheckpoint && heroH > 0 && (
+            <CustomerCheckpoint
+              bottom={heroH - postBtnTopY + 10}
+              onContinue={continueAsCustomer}
+              onClose={closeCheckpoint}
+            />
+          )}
         </View>
 
         {/* ─── TOP ARTISANS ───────────────────────────────────────────────── */}
@@ -940,6 +1097,25 @@ export default function HomeScreen() {
   );
 }
 
+
+// ─── Customer Checkpoint Styles ────────────────────────────────────────────────
+const cp = StyleSheet.create({
+  // Same horizontal inset as the hero (24) so the card lines up with the buttons.
+  wrap:       { position: "absolute", left: 24, right: 24, alignItems: "center", zIndex: 20, elevation: 20 },
+  card:       { width: "100%", backgroundColor: "#0d0d0d", borderRadius: 18, borderWidth: 1.5, borderColor: C.orange, paddingHorizontal: 14, paddingTop: 14, paddingBottom: 12, shadowColor: C.orange, shadowOpacity: 0.28, shadowRadius: 14, shadowOffset: { width: 0, height: 6 }, elevation: 20 },
+  closeBtn:   { position: "absolute", top: 10, right: 10, zIndex: 2 },
+  topRow:     { flexDirection: "row", alignItems: "center", gap: 12, paddingRight: 24 },
+  iconCircle: { width: 44, height: 44, borderRadius: 22, borderWidth: 1.5, borderColor: C.orange, backgroundColor: C.orangeDim, alignItems: "center", justifyContent: "center" },
+  topText:    { flex: 1 },
+  title:      { color: C.white, fontSize: 15.5, fontWeight: "800", lineHeight: 20 },
+  sub:        { color: C.grey1, fontSize: 12.5, lineHeight: 17, marginTop: 4 },
+  cta:        { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, backgroundColor: C.orange, borderRadius: 12, minHeight: 44, marginTop: 12 },
+  ctaTxt:     { color: C.white, fontSize: 14.5, fontWeight: "800" },
+  note:       { color: C.grey2, fontSize: 11.5, textAlign: "center", marginTop: 9 },
+  noteStrong: { color: C.white, fontWeight: "700" },
+  // Tail: rotated square sharing the card's border so it reads as one shape.
+  tail:       { width: 14, height: 14, backgroundColor: "#0d0d0d", borderRightWidth: 1.5, borderBottomWidth: 1.5, borderColor: C.orange, transform: [{ rotate: "45deg" }], marginTop: -8 },
+});
 
 // ─── Search Bar Styles ─────────────────────────────────────────────────────────
 const sb = StyleSheet.create({

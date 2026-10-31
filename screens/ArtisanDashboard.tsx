@@ -8,8 +8,6 @@
 
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { createAudioPlayer } from "expo-audio";
-import { startRingtone, stopRingtone } from "../services/ringtone";
 import * as Location from "expo-location";
 import { useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
@@ -20,8 +18,8 @@ import {
   Image,
   Linking,
   Modal,
-  Pressable,
   Platform,
+  Pressable,
   RefreshControl,
   ScrollView,
   StatusBar,
@@ -32,14 +30,22 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import PremiumGateModal from "../components/PremiumGateModal";
+import RatingPopup from "../components/RatingPopup";
 import { useAuth } from "../services/context";
-import { setupNotificationListeners, setupPushNotifications } from "../services/notificationService";
+import { registerChatRequestHandler, setupNotificationListeners, setupPushNotifications } from "../services/notificationService";
+import { usePremiumPlan } from "../services/premiumPlan";
+import { startRingtone, stopRingtone } from "../services/ringtone";
 import { socketService } from "../services/socketService";
+import { useRatingPrompt } from "../services/useRatingPrompt";
 import AdvertiseScreen from "./advertise";
+import AskZunoBar from "./ArtisanZuno/AskZunoBar";
+import ChatRequestScreen from "./ChatRequestScreen";
 import InviteEarnScreen from "./InviteEarnScreen";
 import MissedJobsScreen, { MissedJobsCard } from "./MissedJobsScreen";
 import MyAdsScreen from "./MyAdsScreen";
 import PerformanceScreen from "./PerformanceScreen";
+import PromoPopup from "./PromoPopup";
 import PromoteServiceScreen from "./PromoteServiceScreen";
 import SettingsScreen from "./SettingsScreen";
 
@@ -83,10 +89,37 @@ const C = {
 const R = 18; // the ONE card radius used across the dashboard
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([promise, new Promise<null>(r => setTimeout(() => r(null), ms))]);
+}
+
+// Neighbourhood name from OpenStreetMap (same method as the customer dashboard).
+async function nominatimArea(lat: number, lng: number): Promise<{ area: string | null; state: string | null } | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=16&accept-language=en&lat=${lat}&lon=${lng}`,
+      { headers: { "User-Agent": "ZunoApp/1.0 (https://zuno.ng)" }, signal: ctrl.signal }
+    );
+    const j = await res.json();
+    const a = j?.address || {};
+    const state: string | null = a.state ? String(a.state).replace(/\s*State$/i, "") : null;
+    const cityOk = a.city && (!state || String(a.city).toLowerCase() !== state.toLowerCase()) ? a.city : null;
+    const area =
+      a.suburb || a.neighbourhood || a.quarter || a.city_district ||
+      a.village || a.hamlet || a.town || cityOk || null;
+    return { area: area ? String(area) : null, state };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function playBeep() {
   startRingtone();
 }
-
 // ─── Small UI primitives ──────────────────────────────────────────────────────
 // Press: fast, subtle press-scale feedback for every tappable card/button.
 function Press({ onPress, style, wrapStyle, fill, disabled, children }: any) {
@@ -902,7 +935,9 @@ export default function ArtisanDashboard({ artisan, token }: any) {
   const { width: winW } = useWindowDimensions();
   const router = useRouter();
   const { refreshArtisanData, logoutArtisan } = useAuth();
-
+   const rating = useRatingPrompt("artisan", token, {
+    onSubmitted: () => { refreshArtisanData().catch(() => {}); },
+  });
   const [online,           setOnline]           = useState<boolean>(
     artisan?.availability_toggle === 1 || artisan?.availability_toggle === true
   );
@@ -941,10 +976,14 @@ export default function ArtisanDashboard({ artisan, token }: any) {
   // Invite & Earn — referral/wallet feature entry point
   const [showInviteEarn,   setShowInviteEarn]   = useState(false);
   const [showMissedJobs,   setShowMissedJobs]   = useState(false);
+  const [chatReqId,        setChatReqId]        = useState<string | null>(null);
 
+ const [premiumGate, setPremiumGate] = useState<null | "required" | "expired">(null);
+  const premiumPlan = usePremiumPlan(token);
   const beepInterval = useRef<ReturnType<typeof setInterval> | null>(null);
   const snoozeTimer  = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seenJobIds   = useRef<Set<string>>(new Set());
+  const toggleBusyRef = useRef(false);
 
   const locationInterval = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -962,7 +1001,7 @@ export default function ArtisanDashboard({ artisan, token }: any) {
       await fetch(`${API}/artisan/location`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+               body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy ?? null }),
       });
     } catch (e) {
       console.warn("[Location] capture failed:", e);
@@ -973,9 +1012,123 @@ export default function ArtisanDashboard({ artisan, token }: any) {
     captureAndSendLocation();
   }, []);
 
+    // ─── Detected area, shown in the top card ──────────────────────────────────
+  const [areaLabel, setAreaLabel] = useState<string>("Detecting location...");
+  const [areaState, setAreaState] = useState<"detecting" | "ready" | "unset">("detecting");
+  const areaBusyRef = useRef(false);
+  const areaLastRef = useRef<{ lat: number; lng: number } | null>(null);
+
+  const detectArea = async (force = false) => {
+    if (areaBusyRef.current) return;
+    areaBusyRef.current = true;
+    if (force || !areaLastRef.current) setAreaState("detecting");
+    try {
+      const perm = await Location.getForegroundPermissionsAsync();
+      const enabled = perm.granted ? await Location.hasServicesEnabledAsync() : false;
+      if (!perm.granted || !enabled) {
+        areaLastRef.current = null;
+        setAreaLabel("Location is off");
+        setAreaState("unset");
+        return;
+      }
+
+      // Real reading only: fresh fix first, then a fix no older than 2 minutes.
+      let pos: Location.LocationObject | null =
+        await withTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }), 10000);
+      if (!pos) pos = await Location.getLastKnownPositionAsync({ maxAge: 120000, requiredAccuracy: 300 });
+      if (!pos) {
+        if (!areaLastRef.current) { setAreaLabel("Location unavailable"); setAreaState("unset"); }
+        else setAreaState("ready");
+        return;
+      }
+      const { latitude, longitude } = pos.coords;
+
+      // Skip the lookup if the artisan has not moved about 300 m.
+      const prev = areaLastRef.current;
+      if (prev && !force && Math.abs(prev.lat - latitude) < 0.003 && Math.abs(prev.lng - longitude) < 0.003) {
+        setAreaState("ready");
+        return;
+      }
+
+      let p: any = null;
+      try {
+        const results = await Location.reverseGeocodeAsync({ latitude, longitude });
+        p = results?.[0] ?? null;
+      } catch {}
+
+      let region: string | null = p?.region ? String(p.region).replace(/\s*State$/i, "") : null;
+      let area: string | null = p?.district || null;
+
+      if (!area) {
+        const osm = await nominatimArea(latitude, longitude);
+        if (osm?.area) area = osm.area;
+        if (osm?.state) region = osm.state;
+      }
+      if (!area) {
+        const cityIsRegion = p?.city && region && String(p.city).toLowerCase() === region.toLowerCase();
+        area = (p?.city && !cityIsRegion ? p.city : null) || p?.subregion || null;
+      }
+
+      if (area) {
+        const sameAsRegion = region && area.toLowerCase() === region.toLowerCase();
+        areaLastRef.current = { lat: latitude, lng: longitude };
+        setAreaLabel(region && !sameAsRegion ? `${area}, ${region}` : area);
+        setAreaState("ready");
+      } else if (region) {
+        areaLastRef.current = { lat: latitude, lng: longitude };
+        setAreaLabel(region);
+        setAreaState("ready");
+      } else if (!areaLastRef.current) {
+        setAreaLabel("Location unavailable");
+        setAreaState("unset");
+      }
+    } catch {
+      if (!areaLastRef.current) { setAreaLabel("Location unavailable"); setAreaState("unset"); }
+    } finally {
+      areaBusyRef.current = false;
+    }
+  };
+
+  // Detect as soon as location access is granted, then re-check every 3 minutes.
   useEffect(() => {
+    if (locationGranted) detectArea(true);
+  }, [locationGranted]);
+
+  useEffect(() => {
+    const iv = setInterval(() => detectArea(false), 3 * 60 * 1000);
+    return () => clearInterval(iv);
+  }, []);
+
+  // Returns a real location reading quickly, or null if location can't be used.
+  // Order: very recent saved fix (instant) -> fresh fix (10s) -> network fix (6s) -> fix up to 10 min old.
+  const getReadyLocation = async (): Promise<{ lat: number; lng: number; accuracy: number | null } | null> => {
+    try {
+      let perm = await Location.getForegroundPermissionsAsync();
+      if (!perm.granted) perm = await Location.requestForegroundPermissionsAsync();
+      if (!perm.granted) {
+        setLocationBlocked(!perm.canAskAgain);
+        return null;
+      }
+      const enabled = await Location.hasServicesEnabledAsync();
+      if (!enabled) return null;
+
+      let pos: Location.LocationObject | null =
+        await Location.getLastKnownPositionAsync({ maxAge: 120000, requiredAccuracy: 300 });
+      if (!pos) pos = await withTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }), 10000);
+       if (!pos) pos = await withTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Low }), 6000);
+      if (!pos) return null;
+      return {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        accuracy: pos.coords.accuracy ?? null,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+   useEffect(() => {
     if (online) {
-      captureAndSendLocation();
       locationInterval.current = setInterval(captureAndSendLocation, 5 * 60 * 1000);
     } else if (locationInterval.current) {
       clearInterval(locationInterval.current);
@@ -983,6 +1136,29 @@ export default function ArtisanDashboard({ artisan, token }: any) {
     }
     return () => { if (locationInterval.current) clearInterval(locationInterval.current); };
   }, [online]);
+
+    // While a job is active, send the real location every 15 seconds (app open).
+  useEffect(() => {
+    let stopped = false;
+    const tick = async () => {
+      try {
+        const activeJob = await AsyncStorage.getItem("zuno_active_job");
+        if (!activeJob || stopped) return;
+        const perm = await Location.getForegroundPermissionsAsync();
+        if (!perm.granted) return;
+        if (!(await Location.hasServicesEnabledAsync())) return;
+        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+        if (stopped) return;
+        await fetch(`${API}/artisan/location`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy ?? null }),
+        });
+      } catch {}
+    };
+    const iv = setInterval(tick, 15000);
+    return () => { stopped = true; clearInterval(iv); };
+  }, [token]);
 
   const stopBeep = () => {
     if (beepInterval.current) { clearInterval(beepInterval.current); beepInterval.current = null; } stopRingtone();
@@ -1005,6 +1181,12 @@ export default function ArtisanDashboard({ artisan, token }: any) {
       setAlerts(prev => [{ ...job, id: jid, status: "pending" }, ...prev]);
     });
 
+     // Tells the server this artisan opened the app (used by the inactivity reminder)
+    fetch(`${API}/artisan/app-open`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => {});
+
     fetchAlerts();
     fetchMissedJobs();
     fetchMyPromotion();
@@ -1012,7 +1194,8 @@ export default function ArtisanDashboard({ artisan, token }: any) {
     setupPushNotifications(token).catch((err) => {
       console.error("[Push] FAILED:", err);
     });
-    const removeSub = setupNotificationListeners((_jobId: any) => { fetchAlerts(); });
+       const removeSub = setupNotificationListeners((_jobId: any) => { fetchAlerts(); });
+    registerChatRequestHandler((id: string) => setChatReqId(id));
 
     // job_taken: another artisan accepted — stop beep and dismiss popup
     const unsubJobTaken = socketService.onJobTaken((data: any) => {
@@ -1090,6 +1273,7 @@ export default function ArtisanDashboard({ artisan, token }: any) {
       unsubAccount();
       unsubBooking();
       removeSub();
+      registerChatRequestHandler(null);
       stopBeep();
       if (snoozeTimer.current) clearTimeout(snoozeTimer.current);
     };
@@ -1162,7 +1346,10 @@ export default function ArtisanDashboard({ artisan, token }: any) {
         }).catch(() => {});
         AsyncStorage.setItem("zuno_active_job", String(jobId)).catch(() => {});
         fetchAlerts();
-      } else if (data.code === "suspended" || data.code === "premium_required") {
+   } else if (data.code === "premium_required" || data.code === "premium_expired") {
+        setPremiumGate(data.code === "premium_expired" ? "expired" : "required");
+        if (!premiumPlan.plan) premiumPlan.reload();
+      } else if (data.code === "suspended") {
         setBlockedReason(data.code);
       } else {
         Alert.alert("Job unavailable", data.message || "This job is no longer available.");
@@ -1217,22 +1404,48 @@ export default function ArtisanDashboard({ artisan, token }: any) {
     await _doToggleOnline(val);
   };
 
-  const _doToggleOnline = async (val: boolean) => {
+   const _doToggleOnline = async (val: boolean) => {
     if (val) {
-      // Going online is gated server-side — wait for the server's real
-      // answer before flipping any UI state, so a blocked artisan never
-      // sees a false "Online" flash before being bounced back offline.
+      if (toggleBusyRef.current) return;
+      toggleBusyRef.current = true;
       setTogglingOnline(true);
       try {
-        const res  = await fetch(`${API}/artisan/availability`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ is_online: true }),
-        });
-        const data = await res.json();
+        const loc = await getReadyLocation();
+        if (!loc) {
+          setOnline(false);
+          Alert.alert(
+            "Location is required to go online",
+            "Please turn on location and allow Zuno to use it, then try again.",
+            [
+              { text: "Not now", style: "cancel" },
+              { text: "Open settings", onPress: () => Linking.openSettings().catch(() => {}) },
+            ]
+          );
+          return;
+        }
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 12000);
+        let res: Response;
+        try {
+          res = await fetch(`${API}/artisan/availability`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ is_online: true, lat: loc.lat, lng: loc.lng, accuracy: loc.accuracy }),
+            signal: ctrl.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          setTogglingOnline(false);
-          setBlockedReason(data.code === "suspended" ? "suspended" : "premium_required");
+          setOnline(false);
+          if (data.code === "suspended" || data.code === "premium_required") {
+            setBlockedReason(data.code);
+          } else if (data.code === "location_required") {
+            Alert.alert("Location is required to go online", data.message || "Please enable location and try again.");
+          } else {
+            Alert.alert("Could not go online", data.message || "Please try again.");
+          }
           return;
         }
         setOnline(true);
@@ -1240,9 +1453,12 @@ export default function ArtisanDashboard({ artisan, token }: any) {
         if (snoozeTimer.current) { clearTimeout(snoozeTimer.current); snoozeTimer.current = null; }
         socketService.emitToggle(artisan.id, 1);
       } catch {
-        // network failure — leave state unchanged rather than guess
+        setOnline(false);
+        Alert.alert("Could not go online", "Check your internet connection and try again.");
+      } finally {
+        toggleBusyRef.current = false;
+        setTogglingOnline(false);
       }
-      setTogglingOnline(false);
       return;
     }
 
@@ -1355,6 +1571,28 @@ export default function ArtisanDashboard({ artisan, token }: any) {
   // ── Quick Access items (each card goes to its OWN destination) ─────────────
   const promoActive = myPromotion?.status === "active" && myPromotion?.payment_status === "successful";
   const qW = Math.max(76, Math.floor((winW - 32 - 10 * 3) / 3.6)); // ~3.6 cards visible → hints "swipe"
+   // Where popup-ad taps of type "app screen" go. Type these names in the admin panel.
+  const handlePromoNavigate = (screen: string) => {
+    switch (screen) {
+      case "plans":   router.push("/plans"); break;
+      case "boost":   setShowAdvertise(true); break;
+      case "invite":  setShowInviteEarn(true); break;
+      case "jobs":    router.push("/jobs"); break;
+      case "status":  router.push("/status"); break;
+      case "profile": router.push("/profile"); break;
+      case "support": router.push("/support"); break;
+      default: break;
+    }
+  };
+
+  // The popup waits until nothing else is on screen.
+  const popupReady =
+    locationGranted === true && !pendingJob && !bookingAlert && !acceptedInfo &&
+    !showDrawer && !showSettings && !showAdvertise && !showPromoteService && !showMyAds &&
+    !showPerformance && !showInviteEarn && !showMissedJobs && !premiumGate && !blockedReason &&
+    !showUpgradeSheet && !showAvailability && !showAllTools && !showBell && !showSupportMenu &&
+    !showActiveJobWarn && !rating.current;
+
   const quickItems = [
     { id: "invite",    icon: "person-add",  tint: C.orange,     title: "Invite Friends", sub: "Earn ₦4,000 per referral",   onPress: () => setShowInviteEarn(true) },
     { id: "jobs",      icon: "briefcase",   tint: C.blue,       title: "Jobs",           sub: "Job alerts & bookings",      badge: unreadCount, onPress: () => router.push("/jobs") },
@@ -1375,7 +1613,7 @@ export default function ArtisanDashboard({ artisan, token }: any) {
           job={pendingJob}
           onAccept={handleAccept}
           onDecline={handleDecline}
-          isBasic={isBasic}
+         isBasic={false}
           onUpgrade={() => {
             stopBeep();
             setPendingJob(null);
@@ -1384,6 +1622,18 @@ export default function ArtisanDashboard({ artisan, token }: any) {
           }}
         />
       )}
+
+        <RatingPopup
+        visible={!!rating.current}
+        item={rating.current}
+        raterRole="artisan"
+        submitting={rating.submitting}
+        success={rating.success}
+        error={rating.error}
+        onClose={rating.dismiss}
+        onSubmit={rating.submit}
+      />
+
       {showBell && (
         <NotificationBell
           alerts={alerts}
@@ -1409,6 +1659,16 @@ export default function ArtisanDashboard({ artisan, token }: any) {
           _doToggleOnline(true);
         }}
       />
+      <PremiumGateModal
+        visible={!!premiumGate}
+        reason={premiumGate || "required"}
+        plan={premiumPlan.plan}
+        loadingPlan={premiumPlan.loading}
+        onRetryPlan={premiumPlan.reload}
+        onViewPlans={() => { setPremiumGate(null); router.push("/plans"); }}
+        onChatAdmin={() => { setPremiumGate(null); router.push("/support"); }}
+        onClose={() => setPremiumGate(null)}
+      />
       <AccountBlockedModal
         visible={!!blockedReason}
         reason={blockedReason}
@@ -1431,6 +1691,10 @@ export default function ArtisanDashboard({ artisan, token }: any) {
           <View style={st.brandBar} />
         </View>
         <View style={{ flex: 1 }} />
+        <Press onPress={() => router.push("/support")} wrapStyle={{ marginRight: 10 }} style={st.helpBtn}>
+          <Ionicons name="headset" size={18} color={C.orange} />
+          <Text style={st.helpTxt}>Help</Text>
+        </Press>
         <Press onPress={() => setShowMyAds(true)} wrapStyle={{ marginRight: 10 }} style={st.iconBtn}>
           <Ionicons name="megaphone-outline" size={20} color={C.text} />
           {myPromotion?.status === "active" && (
@@ -1508,7 +1772,18 @@ export default function ArtisanDashboard({ artisan, token }: any) {
         onGoOffline={() => snooze(0)}
         onGoOnline={() => toggleOnline(true)}
       />
+       <ChatRequestScreen
+        requestId={chatReqId}
+        token={token}
+        onClose={() => setChatReqId(null)}
+        onAccepted={(convId) => {
+          setChatReqId(null);
+          if (convId) router.push({ pathname: "/chat/[room]", params: { room: convId, socketRoom: convId, publicId: convId, customerName: "Customer" } });
+        }}
+        onNeedPlan={() => { setChatReqId(null); router.push("/plans"); }}
+      />
       <QuickAccessSheet visible={showAllTools} items={quickItems} onClose={() => setShowAllTools(false)} />
+      <PromoPopup audience="artisan" enabled={popupReady} onNavigate={handlePromoNavigate} />
 
       {/* ── ONE continuous scroll ─────────────────────────────────────────── */}
       <ScrollView
@@ -1532,6 +1807,19 @@ export default function ArtisanDashboard({ artisan, token }: any) {
             })}
           />
         )}
+
+                {rating.pendingItems.length > 0 && !rating.current && (
+          <Press onPress={() => rating.openItem(rating.pendingItems[0])} wrapStyle={st.block} style={st.rateCard}>
+            <View style={st.rateIcon}><Ionicons name="star" size={20} color={C.gold} /></View>
+            <View style={{ flex: 1 }}>
+              <Text style={st.rateTitle}>Rate {rating.pendingItems[0].other_name}</Text>
+              <Text style={st.rateSub} numberOfLines={1}>{rating.pendingItems[0].job_title} · tap to rate</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={C.gold} />
+          </Press>
+        )}
+
+        <AskZunoBar />
 
         {/* 1 · ARTISAN PROFILE CARD — identity, invite, online toggle, status, plan */}
         <View style={[st.block, st.card, st.profile]}>
@@ -1558,11 +1846,45 @@ export default function ArtisanDashboard({ artisan, token }: any) {
                 <Text style={st.greet}>Good day,</Text>
                 <Text style={st.name} numberOfLines={1}>{artisan?.full_name || artisan?.name || "Artisan"}</Text>
                 <Text style={st.skill} numberOfLines={1}>{artisan?.category || artisan?.skill || "Technician"}</Text>
-                <View style={st.locRow}>
-                  <Ionicons name="location-sharp" size={13} color={C.orange} />
-                  <Text style={st.loc} numberOfLines={1}>{artisan?.lga || "Lagos"}</Text>
-                </View>
+                   {areaState !== "unset" && (
+                  <TouchableOpacity
+                    style={st.locRow}
+                    activeOpacity={0.7}
+                    onPress={() => detectArea(true)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                    <Ionicons name="location-sharp" size={13} color={C.orange} />
+                    <Text style={st.loc} numberOfLines={1}>
+                      {areaLabel}
+                    </Text>
+                    {areaState === "detecting" && (
+                      <ActivityIndicator size="small" color={C.soft} style={{ marginLeft: 6, transform: [{ scale: 0.6 }] }} />
+                    )}
+                  </TouchableOpacity>
+                )}
               </View>
+            </View>
+          </View>
+
+                    {/* Stats: real values from the server, never typed in */}
+          <View style={st.statsRow}>
+            <View style={st.statCell}>
+              <MaterialCommunityIcons name="wrench" size={20} color={C.orange} />
+              <Text style={st.statNum}>{Number(artisan?.jobs_completed ?? 0).toLocaleString()}</Text>
+              <Text style={st.statLbl}>Jobs Completed</Text>
+            </View>
+            <View style={st.statDivider} />
+            <View style={st.statCell}>
+              <Ionicons name="star" size={20} color={C.gold} />
+              <Text style={st.statNum}>
+                {Number(artisan?.total_reviews ?? 0) > 0 ? Number(artisan?.rating).toFixed(1) : "—"}
+              </Text>
+              <Text style={st.statLbl}>Rating</Text>
+            </View>
+            <View style={st.statDivider} />
+            <View style={st.statCell}>
+              <Ionicons name="chatbubble-ellipses" size={20} color={C.orange} />
+              <Text style={st.statNum}>{Number(artisan?.total_reviews ?? 0).toLocaleString()}</Text>
+              <Text style={st.statLbl}>Reviews</Text>
             </View>
           </View>
 
@@ -1671,6 +1993,16 @@ const st = StyleSheet.create({
   card:    { backgroundColor: C.surface, borderRadius: R, borderWidth: 1, borderColor: C.line },
   locIcon: { width: 88, height: 88, borderRadius: 44, backgroundColor: C.orangeBg, alignItems: "center", justifyContent: "center" },
 
+   statsRow:    { flexDirection: "row", alignItems: "center", marginTop: 14, backgroundColor: "rgba(255,255,255,0.03)", borderRadius: 16, borderWidth: 1, borderColor: C.line, paddingVertical: 12 },
+  statCell:    { flex: 1, alignItems: "center", gap: 3 },
+  statNum:     { color: C.text, fontSize: 22, fontWeight: "900" },
+  statLbl:     { color: C.soft, fontSize: 12, fontWeight: "600" },
+  statDivider: { width: 1, height: 44, backgroundColor: C.line },
+  rateCard:    { flexDirection: "row", alignItems: "center", gap: 12, backgroundColor: C.goldBg, borderWidth: 1, borderColor: C.goldLine, borderRadius: R, padding: 14 },
+  rateIcon:    { width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(255,184,0,0.18)", alignItems: "center", justifyContent: "center" },
+  rateTitle:   { color: C.text, fontSize: 15, fontWeight: "800" },
+  rateSub:     { color: C.soft, fontSize: 12.5, marginTop: 2 },
+
   // header
   topBar:       { flexDirection: "row", alignItems: "center", paddingHorizontal: 16, paddingBottom: 12, backgroundColor: C.bg },
   brand:        { color: C.orange, fontSize: 28, fontWeight: "900", letterSpacing: -1 },
@@ -1678,6 +2010,8 @@ const st = StyleSheet.create({
   iconBtn:      { width: 42, height: 42, borderRadius: 13, backgroundColor: C.surface2, borderWidth: 1, borderColor: C.line, alignItems: "center", justifyContent: "center" },
   iconBadge:    { position: "absolute", top: -5, right: -5, backgroundColor: C.orange, borderRadius: 9, minWidth: 18, height: 18, alignItems: "center", justifyContent: "center", paddingHorizontal: 4, borderWidth: 2, borderColor: C.bg },
   iconBadgeTxt: { color: "#fff", fontSize: 10, fontWeight: "800" },
+  helpBtn: { flexDirection: "row", alignItems: "center", gap: 6, height: 42, paddingHorizontal: 12, borderRadius: 21, borderWidth: 1.5, borderColor: C.orange, backgroundColor: C.orangeBg },
+  helpTxt: { color: C.orange, fontSize: 13, fontWeight: "800" },
 
   // section header
   secHead:  { flexDirection: "row", alignItems: "center", marginBottom: 12 },

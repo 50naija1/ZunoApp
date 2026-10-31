@@ -140,7 +140,7 @@ function Navigation() {
       const type = data?.type as string;
       if (type === "status_activity" && data?.status_id) {
        router.push({ pathname: "/status-insights", params: { id: String(data.status_id) } });
-      } else if (type === "upgrade_prompt") router.push("/plans");
+   } else if (type === "upgrade_prompt" || type === "upgrade_nudge") router.push("/plans");
       else if (type === "job_alert" || type === "job_alert_reminder") router.push("/jobs");
       else router.push("/artisan");
     });
@@ -356,7 +356,7 @@ function Navigation() {
   // Chat on their dashboard. Explicitly hiding it here closes that gap —
   // "chat-tab" (artisan-only) is hidden here for the same reason.
   return (
-    <Tabs screenOptions={{ ...sharedScreenOptions, tabBarStyle: { display: "none" } }}>
+ <Tabs backBehavior="history" screenOptions={{ ...sharedScreenOptions, tabBarStyle: { display: "none" } }}>
       <Tabs.Screen name="index"   options={{ href: null }} />
       <Tabs.Screen name="browse"  options={{ href: null }} />
       <Tabs.Screen name="post"    options={{ href: null }} />

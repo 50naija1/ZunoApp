@@ -74,9 +74,12 @@ import {
 } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { JobCancelModal } from "../components/chat/JobCancelModal";
 import { VideoPlayerModal } from "../components/chat/VideoPlayerModal";
+import RatingPopup from "../components/RatingPopup";
 import { useAuth } from "../services/context";
 import { socketService } from "../services/socketService";
+import { useRatingPrompt } from "../services/useRatingPrompt";
 
 import { MessageBubble } from "../components/chat/MessageBubble";
 import { VoiceRecordingBar } from "../components/chat/VoiceRecordingBar";
@@ -157,7 +160,79 @@ export function ChatDetailModal({ onClose, room, jobId, publicId, artisanToken, 
   const [viewImage,       setViewImage]       = useState<string | null>(null);
     const [viewVideo,       setViewVideo]       = useState<string | null>(null);
   const listRef = useRef<FlatList>(null);
+   const router = useRouter();
+ const [chatLocked, setChatLocked] = useState(false);
+  const [isBlocked, setIsBlocked] = useState(false);
+  const [blockedBy, setBlockedBy] = useState<string | null>(null);
+  const [blockBusy, setBlockBusy] = useState(false);
+  const applyConvInfo = (c: any) => {
+    if (!c) return;
+    setIsBlocked(c.status === "blocked");
+    setBlockedBy(c.blocked_by || null);
+  };
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ── Job control (chat-request jobs only) ──
+  const [jobInfo, setJobInfo] = useState<{ job_id: number; status: string; reasons: string[] } | null>(null);
+  const [showCancelJob, setShowCancelJob] = useState(false);
+  const [jobBusy, setJobBusy] = useState(false);
+  const rating = useRatingPrompt("artisan", artisanToken);
+
+  const refreshJob = () => {
+    if (!publicId) return;
+    fetch(`${API}/chat-requests/active/job?conversation=${publicId}`, { headers: { Authorization: `Bearer ${artisanToken}` } })
+      .then(r => r.json())
+      .then(d => { if (d.success) setJobInfo(d.job || null); })
+      .catch(() => {});
+  };
+  useEffect(() => {
+    if (!publicId) return;
+    refreshJob();
+    const iv = setInterval(refreshJob, 5000);
+    return () => clearInterval(iv);
+  }, [publicId]);
+
+  const confirmCompleteJob = () => {
+    if (!jobInfo || jobBusy) return;
+    Alert.alert("Have you completed this job?", "This will tell the customer and ask both of you to rate each other.", [
+      { text: "Go Back", style: "cancel" },
+      {
+        text: "Confirm Completion",
+        onPress: async () => {
+          setJobBusy(true);
+          try {
+            const res = await fetch(`${API}/chat-requests/job/${jobInfo.job_id}/complete`, { method: "POST", headers: { Authorization: `Bearer ${artisanToken}` } });
+            const data = await res.json().catch(() => ({} as any));
+              if (res.ok && data.success) {
+              setJobInfo({ ...jobInfo, status: "completed" });
+              if (data.rating_request) rating.openFromCompletion(data.rating_request);
+              rating.check();
+            }
+            else Alert.alert("Could not complete", data.message || "Please try again.");
+          } catch { Alert.alert("Network error", "Check your connection and try again."); }
+          setJobBusy(false);
+          refreshJob();
+        },
+      },
+    ]);
+  };
+
+  const cancelJob = async (reason: string, note: string) => {
+    if (!jobInfo || jobBusy) return;
+    setJobBusy(true);
+    try {
+      const res = await fetch(`${API}/chat-requests/job/${jobInfo.job_id}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
+        body: JSON.stringify({ reason, note }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (res.ok && data.success) { setShowCancelJob(false); setJobInfo({ ...jobInfo, status: "cancelled" }); }
+      else Alert.alert("Could not cancel", data.message || "Please try again.");
+    } catch { Alert.alert("Network error", "Check your connection and try again."); }
+    setJobBusy(false);
+    refreshJob();
+  };
 
   const hasValidId = !!publicId && publicId !== "undefined";
   const isLight = !!bgTheme.light;
@@ -229,8 +304,8 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
 
     fetch(`${API}/artisan/conversations/${publicId}`, { headers: { Authorization: `Bearer ${artisanToken}` } })
       .then(r => r.json())
-      .then(d => { if (d.success) setMessages(d.messages || []); else setLoadError(true); })
-      .catch(() => setLoadError(true));
+   .then(d => { if (d.success) { setMessages(d.messages || []); setChatLocked(!!d.chat_locked); applyConvInfo(d.conversation); } else setLoadError(true); })
+     .catch(() => setLoadError(true));
 
     socketService.joinChatRoom(room);
     (socketService as any).joinJobRoom?.(jobId);
@@ -267,7 +342,9 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
       fetch(`${API}/artisan/conversations/${publicId}`, { headers: { Authorization: `Bearer ${artisanToken}` } })
         .then(r => r.json())
         .then(d => {
-          if (!d.success) return;
+        if (!d.success) return;
+          applyConvInfo(d.conversation);
+          setChatLocked(!!d.chat_locked);
           setMessages(prev => {
             const merged = mergeServerMessages(prev, d.messages || []);
             return shouldSkipUpdate(prev, merged) ? prev : merged;
@@ -328,12 +405,14 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
         body: JSON.stringify({ message: text }),
       });
-      const data = await res.json().catch(() => ({} as any));
+          const data = await res.json().catch(() => ({} as any));
+      console.log("[send artisan]", res.status, publicId, JSON.stringify(data));
       if (res.ok && data.success && data.message) {
         setMessages(prev => reconcileWithServerResponse(prev, clientId, data.message));
       } else {
         setMessages(prev => markFailed(prev, clientId, data.message || "Could not send message"));
       }
+      if (data.code === "CHAT_LOCKED") setChatLocked(true);
     } catch (err: any) {
       setMessages(prev => markFailed(prev, clientId, err?.message || "Network error"));
     }
@@ -549,6 +628,64 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
     );
   };
 
+  const doBlock = () => {
+    setShowMoreMenu(false);
+    if (!hasValidId || blockBusy) return;
+    Alert.alert(
+      "Block this customer?",
+      `You and ${otherName || "this customer"} will not be able to send messages in this chat. You can unblock anytime.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Block", style: "destructive",
+          onPress: async () => {
+            setBlockBusy(true);
+            try {
+              const res = await fetch(`${API}/artisan/conversations/${publicId}/block`, {
+                method: "POST", headers: { Authorization: `Bearer ${artisanToken}` },
+              });
+              const data = await res.json().catch(() => ({} as any));
+              if (res.ok && data.success) { setIsBlocked(true); setBlockedBy("artisan"); }
+              else Alert.alert("Could not block", data.message || "Please try again.");
+            } catch {
+              Alert.alert("Network error", "Check your connection and try again.");
+            }
+            setBlockBusy(false);
+          },
+        },
+      ]
+    );
+  };
+
+  const doUnblock = () => {
+    setShowMoreMenu(false);
+    if (!hasValidId || blockBusy) return;
+    Alert.alert(
+      "Unblock this customer?",
+      "You will be able to send and receive messages again.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unblock",
+          onPress: async () => {
+            setBlockBusy(true);
+            try {
+              const res = await fetch(`${API}/artisan/conversations/${publicId}/unblock`, {
+                method: "POST", headers: { Authorization: `Bearer ${artisanToken}` },
+              });
+              const data = await res.json().catch(() => ({} as any));
+              if (res.ok && data.success) { setIsBlocked(false); setBlockedBy(null); }
+              else Alert.alert("Could not unblock", data.message || "Please try again.");
+            } catch {
+              Alert.alert("Network error", "Check your connection and try again.");
+            }
+            setBlockBusy(false);
+          },
+        },
+      ]
+    );
+  };
+
   const renderMessage = ({ item: m, index: i }: { item: ChatMessage; index: number }) => (
     <MessageBubble
       message={m}
@@ -600,9 +737,9 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
             <Ionicons name="trash-outline" size={17} color="#ef4444" />
             <Text style={cd.moreMenuItemDangerTxt}>Clear Chat</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={cd.moreMenuItem} onPress={blockContact}>
-            <Ionicons name="ban-outline" size={17} color="#ef4444" />
-            <Text style={cd.moreMenuItemDangerTxt}>Block Contact</Text>
+        <TouchableOpacity style={cd.moreMenuItem} onPress={isBlocked ? (blockedBy === "artisan" ? doUnblock : () => { setShowMoreMenu(false); Alert.alert("Chat blocked", blockedBy === "admin" ? "This chat was restricted by Zuno Support." : "This chat is blocked. You cannot send messages in it."); }) : doBlock}>
+         <Ionicons name={isBlocked ? "shield-checkmark-outline" : "ban-outline"} size={17} color={isBlocked ? "#22c55e" : "#ef4444"} />
+         <Text style={[cd.moreMenuItemDangerTxt, isBlocked && { color: "#22c55e" }]}>{isBlocked ? "Unblock Customer" : "Block Customer"}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -621,7 +758,18 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
         </View>
       )}
 
-      {!hasValidId || loadError ? (
+      {chatLocked ? (
+        <View style={cd.errorBox}>
+          <Ionicons name="lock-closed" size={44} color="#f97316" />
+          <Text style={[cd.errorTitle, isLight && cd.errorTitleLight]}>Subscribe to read this message</Text>
+          <Text style={[cd.errorSub, isLight && cd.errorSubLight]}>
+            {otherName || "A customer"} sent you a message about a job. Free (Basic) accounts can't read or reply to customer chats. Upgrade to a paid plan to unlock this chat.
+          </Text>
+          <TouchableOpacity style={cd.lockBtn} onPress={() => { onClose(); router.push("/plans"); }} activeOpacity={0.85}>
+            <Text style={cd.lockBtnTxt}>Subscribe Now</Text>
+          </TouchableOpacity>
+        </View>
+      ) : !hasValidId || loadError ? (
         <View style={cd.errorBox}>
           <Ionicons name="alert-circle-outline" size={40} color="#ef4444" />
           <Text style={[cd.errorTitle, isLight && cd.errorTitleLight]}>Couldn't load this conversation</Text>
@@ -667,6 +815,54 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
             >
               <Ionicons name="chevron-down" size={22} color={isLight ? "#111827" : "#fff"} />
             </TouchableOpacity>
+          )}
+
+            <RatingPopup
+            visible={!!rating.current}
+            item={rating.current}
+            raterRole="artisan"
+            submitting={rating.submitting}
+            success={rating.success}
+            error={rating.error}
+            onClose={rating.dismiss}
+            onSubmit={rating.submit}
+          />
+
+             {jobInfo && (
+            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: 1, borderTopColor: isLight ? "#e5e7eb" : "#222", backgroundColor: isLight ? "#f9fafb" : "#0f0f0f" }}>
+              <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 11, fontWeight: "800", letterSpacing: 1, marginBottom: 6 }}>JOB CONTROL</Text>
+              {(jobInfo.status === "assigned" || jobInfo.status === "in_progress") ? (
+                <>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 14, fontWeight: "800" }}>Mark Job as Completed</Text>
+                      <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 12, marginTop: 1 }}>Turn on when the service has been completed.</Text>
+                    </View>
+                    <TouchableOpacity onPress={confirmCompleteJob} disabled={jobBusy} activeOpacity={0.8}
+                      style={{ width: 50, height: 28, borderRadius: 14, backgroundColor: "#3a3a3a", justifyContent: "center", paddingHorizontal: 3, opacity: jobBusy ? 0.6 : 1 }}>
+                      <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: "#fff" }} />
+                    </TouchableOpacity>
+                  </View>
+                  <TouchableOpacity onPress={() => setShowCancelJob(true)} disabled={jobBusy} activeOpacity={0.8}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 10, paddingVertical: 10, paddingHorizontal: 12, borderRadius: 10, backgroundColor: "rgba(239,68,68,0.08)", borderWidth: 1, borderColor: "rgba(239,68,68,0.25)" }}>
+                    <Ionicons name="close-circle-outline" size={18} color="#ef4444" />
+                    <Text style={{ color: "#ef4444", fontWeight: "700", fontSize: 13 }}>Cancel Job</Text>
+                  </TouchableOpacity>
+                </>
+              ) : jobInfo.status === "completed" ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <View style={{ width: 50, height: 28, borderRadius: 14, backgroundColor: "#22c55e", justifyContent: "center", alignItems: "flex-end", paddingHorizontal: 3 }}>
+                    <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: "#fff" }} />
+                  </View>
+                  <Text style={{ color: "#22c55e", fontWeight: "800", fontSize: 13 }}>Job completed</Text>
+                </View>
+              ) : (
+                <Text style={{ color: "#ef4444", fontWeight: "800", fontSize: 13 }}>This job was cancelled</Text>
+              )}
+            </View>
+          )}
+          {showCancelJob && jobInfo && (
+            <JobCancelModal reasons={jobInfo.reasons || []} busy={jobBusy} onClose={() => setShowCancelJob(false)} onConfirm={cancelJob} />
           )}
 
           {replyTo && (
@@ -719,7 +915,26 @@ const [keyboardVisible, setKeyboardVisible] = useState(false);
             </View>
           )}
 
-              {isRecording ? (
+            {isBlocked ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: (keyboardVisible ? 12 : Math.max(insetsCd.bottom, 12)) + 4, borderTopWidth: 1, borderTopColor: isLight ? "#e5e7eb" : "#222", alignItems: "center", gap: 10 }}>
+            <Ionicons name="lock-closed" size={22} color="#f59e0b" />
+            <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 15, fontWeight: "800" }}>
+              {blockedBy === "admin" ? "Chat restricted" : blockedBy === "artisan" ? "You have blocked this customer" : "This chat is blocked"}
+            </Text>
+            <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 13, textAlign: "center", lineHeight: 19 }}>
+              {blockedBy === "admin"
+                ? "This conversation was restricted by Zuno Support. You cannot send messages right now."
+                : blockedBy === "artisan"
+                  ? "You cannot send or receive messages in this conversation while the block is active."
+                  : "You cannot send messages in this conversation."}
+            </Text>
+            {blockedBy === "artisan" && (
+              <TouchableOpacity onPress={doUnblock} activeOpacity={0.85} style={{ backgroundColor: "#f97316", borderRadius: 12, paddingVertical: 12, paddingHorizontal: 28, marginTop: 4 }}>
+                <Text style={{ color: "#fff", fontWeight: "800", fontSize: 14 }}>Unblock customer</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        ) : isRecording ? (
           <VoiceRecordingBar
             seconds={recordSecs}
             onCancel={cancelRecording}
@@ -1313,6 +1528,8 @@ const cd = StyleSheet.create({
   errorTitleLight: { color: "#111827" },
   errorSub:     { color: "#888", fontSize: 13, textAlign: "center", lineHeight: 20 },
   errorSubLight: { color: "#6b7280" },
+  lockBtn:      { backgroundColor: "#f97316", borderRadius: 14, paddingVertical: 14, paddingHorizontal: 36, marginTop: 14 },
+  lockBtnTxt:   { color: "#fff", fontWeight: "900", fontSize: 15 },
   bubbleRow:    { flexDirection: "row", marginBottom: 6 },
   bubbleRowMe:  { justifyContent: "flex-end" },
   bubble:       { maxWidth: "80%", borderRadius: 18, paddingHorizontal: 12, paddingVertical: 8 },
