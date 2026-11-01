@@ -46,12 +46,13 @@ const API = "https://zuno.ng/api";
  */
 
 const CANCEL_REASONS = [
-  { icon: "⚡", label: "No electricity at location" },
-  { icon: "🚪", label: "Customer was unavailable" },
-  { icon: "📅", label: "Customer postponed the job" },
-  { icon: "❓", label: "Wrong or invalid request" },
-  { icon: "💰", label: "Price disagreement" },
-  { icon: "✏️", label: "Other reason" },
+  { icon: "💰", label: "We could not agree on the price" },
+  { icon: "🙅", label: "The customer no longer needs the service" },
+  { icon: "🚫", label: "The artisan is unavailable" },
+  { icon: "📝", label: "The job details have changed" },
+  { icon: "📅", label: "The appointment cannot be completed" },
+  { icon: "❓", label: "The wrong service was requested" },
+  { icon: "✏️", label: "Other" },
 ];
 
 type TabKey = "active" | "completed" | "cancelled";
@@ -97,22 +98,19 @@ function CompleteJobModal({ visible, jobTitle, onConfirm, onCancel }: {
 // ─── Cancel Job Modal ─────────────────────────────────────────────────────────
 function CancelJobModal({ visible, jobTitle, onConfirm, onClose }: {
   visible: boolean; jobTitle: string;
-  onConfirm: (reason: string) => void; onClose: () => void;
+  onConfirm: (reason: string, note: string) => void; onClose: () => void;
 }) {
   const [selected, setSelected] = useState<string>("");
   const [custom,   setCustom]   = useState("");
 
   const handleConfirm = () => {
-    const reason = selected === "Other reason" ? custom.trim() : selected
-      ? selected + (custom.trim() ? ". " + custom.trim() : "")
-      : custom.trim();
-    if (!reason) return;
-    onConfirm(reason);
+    if (!selected) return;
+    onConfirm(selected, custom.trim());
     setSelected("");
     setCustom("");
   };
 
-  const canSubmit = selected !== "" || custom.trim() !== "";
+  const canSubmit = selected !== "";
 
   return (
     <Modal transparent visible={visible} animationType="slide" statusBarTranslucent>
@@ -420,7 +418,16 @@ export default function JobsScreen() {
       });
       if (res.status === 401) { setJobs([]); setLoading(false); return; }
       const data = await res.json();
-      setJobs(data.alerts || data.jobs || []);
+      let list: any[] = data.alerts || data.jobs || [];
+      try {
+        const r2 = await fetch(`${API}/chat-requests/artisan/jobs`, { headers: { Authorization: `Bearer ${artisanToken}` } });
+        const d2 = await r2.json();
+        if (d2.success && Array.isArray(d2.jobs)) {
+          const ids = new Set(d2.jobs.map((j: any) => String(j.id)));
+          list = [...d2.jobs, ...list.filter((j: any) => !ids.has(String(j.id)))];
+        }
+      } catch {}
+      setJobs(list);
     } catch {}
     setLoading(false);
   };
@@ -439,10 +446,6 @@ export default function JobsScreen() {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
       });
-
-        if (res.ok && data.success && data.rating_request) {
-        rating.openFromCompletion({ ...data.rating_request, show_now: true });
-      }
 
       const data = await res.json();
       if (res.ok) {
@@ -508,18 +511,22 @@ export default function JobsScreen() {
     setCompleteModal(p => ({ ...p, visible: false }));
     setCompleting(jobId);
     try {
-      const res  = await fetch(`${API}/jobs/complete`, {
+      const isChat = !!jobs.find(j => String(j.id) === String(jobId))?.chat_request;
+      const res  = await fetch(isChat ? `${API}/chat-requests/job/${jobId}/complete` : `${API}/jobs/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
         body: JSON.stringify({ job_id: jobId, artisan_id: artisanData?.id }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({} as any));
       if (res.ok && data.success) {
-        // Clear active job
+        if (data.rating_request) rating.openFromCompletion({ ...data.rating_request, show_now: true });
+        rating.check();
         setActiveJobId(null);
         await AsyncStorage.removeItem("zuno_active_job");
         fetchJobs();
         await refreshArtisanData();
+      } else {
+        Alert.alert("Could not complete", data.message || "Please try again.");
       }
     } catch {}
     setCompleting(null);
@@ -530,15 +537,16 @@ export default function JobsScreen() {
     setCancelModal({ visible: true, jobId, jobTitle });
   };
 
-  const confirmCancelJob = async (reason: string) => {
+  const confirmCancelJob = async (reason: string, note: string = "") => {
     const { jobId } = cancelModal;
     setCancelModal(p => ({ ...p, visible: false }));
     setCancelling(jobId);
     try {
-      const res  = await fetch(`${API}/jobs/artisan-cancel`, {
+      const isChat = !!jobs.find(j => String(j.id) === String(jobId))?.chat_request;
+      const res  = await fetch(isChat ? `${API}/chat-requests/job/${jobId}/cancel` : `${API}/jobs/artisan-cancel`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
-        body: JSON.stringify({ job_id: jobId, artisan_id: artisanData?.id, reason }),
+        body: JSON.stringify(isChat ? { reason, note } : { job_id: jobId, artisan_id: artisanData?.id, reason }),
       });
       const data = await res.json();
       if (res.ok && data.success) {

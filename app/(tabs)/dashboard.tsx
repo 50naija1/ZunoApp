@@ -337,7 +337,7 @@ export default function DashboardScreen() {
     setShowBrowse(false);
     setShowSearch(false);
     setPostJobTarget(target ?? null);
-    setPostJobKey(k => k + 1);
+    if (target) setPostJobKey(k => k + 1);
     setHasOpenedPostJob(true);
     setShowPostJob(true);
   }, []);

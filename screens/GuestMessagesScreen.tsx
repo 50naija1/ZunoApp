@@ -925,6 +925,12 @@ export function ConversationDetail({ onClose, conversation, sessionToken }: {
               </TouchableOpacity>
             )}
           </View>
+           ) : jobInfo?.status === "cancelled" ? (
+          <View style={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: (keyboardVisible ? 12 : Math.max(insetsCd.bottom, 12)) + 4, borderTopWidth: 1, borderTopColor: isLight ? "#e5e7eb" : "#222", alignItems: "center", gap: 6 }}>
+            <Ionicons name="lock-closed" size={20} color="#ef4444" />
+            <Text style={{ color: isLight ? "#111827" : "#fff", fontSize: 14, fontWeight: "800" }}>Chat closed</Text>
+            <Text style={{ color: isLight ? "#6b7280" : "#9ca3af", fontSize: 12.5, textAlign: "center", lineHeight: 18 }}>This job was cancelled, so messages are turned off. Your chat history is kept.</Text>
+          </View>
         ) : isRecording ? (
           <VoiceRecordingBar
             seconds={recordSecs}
