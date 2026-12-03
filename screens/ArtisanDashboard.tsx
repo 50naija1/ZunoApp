@@ -9,12 +9,13 @@
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Location from "expo-location";
-import { useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  AppState,
   Image,
   Linking,
   Modal,
@@ -154,6 +155,38 @@ function PulseDot({ color, active = true, size = 9 }: { color: string; active?: 
         />
       )}
       <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: color }} />
+    </View>
+  );
+}
+
+// UnreadBadge: big, bold, pulsing red count badge. Shows 1, 2, 3 ... 99+.
+function UnreadBadge({ count, ring, style, size = 26 }: { count: number; ring: string; style?: any; size?: number }) {
+  const pulse = useRef(new Animated.Value(0)).current;
+  const on = count > 0;
+  useEffect(() => {
+    if (!on) { pulse.setValue(0); return; }
+    const loop = Animated.loop(Animated.timing(pulse, { toValue: 1, duration: 1100, useNativeDriver: true }));
+    loop.start();
+    return () => loop.stop();
+  }, [on]);
+  if (!on) return null;
+  const label = count > 99 ? "99+" : String(count);
+  return (
+    <View pointerEvents="none" style={[{ position: "absolute", alignItems: "center", justifyContent: "center", zIndex: 10 }, style]}>
+      <Animated.View
+        style={{
+          position: "absolute", width: size, height: size, borderRadius: size / 2, backgroundColor: "#EF4444",
+          opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.55, 0] }),
+          transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 2] }) }],
+        }}
+      />
+      <View
+        style={{
+          minWidth: size, height: size, borderRadius: size / 2, paddingHorizontal: label.length > 1 ? 7 : 0,
+          backgroundColor: "#EF4444", alignItems: "center", justifyContent: "center", borderWidth: 2.5, borderColor: ring,
+        }}>
+        <Text style={{ color: "#fff", fontSize: size * 0.58, fontWeight: "900", includeFontPadding: false }}>{label}</Text>
+      </View>
     </View>
   );
 }
@@ -977,6 +1010,8 @@ export default function ArtisanDashboard({ artisan, token }: any) {
   const [showInviteEarn,   setShowInviteEarn]   = useState(false);
   const [showMissedJobs,   setShowMissedJobs]   = useState(false);
   const [chatReqId,        setChatReqId]        = useState<string | null>(null);
+  const [supportUnread, setSupportUnread] = useState(0);
+
 
  const [premiumGate, setPremiumGate] = useState<null | "required" | "expired">(null);
   const premiumPlan = usePremiumPlan(token);
@@ -1318,6 +1353,22 @@ export default function ArtisanDashboard({ artisan, token }: any) {
     }
   };
 
+    const fetchSupportUnread = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/artisan/support/unread`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (data?.success) setSupportUnread(Math.max(0, Number(data.unread) || 0));
+    } catch {}
+  }, [token]);
+
+  useFocusEffect(useCallback(() => { fetchSupportUnread(); }, [fetchSupportUnread]));
+
+  useEffect(() => {
+    const iv = setInterval(fetchSupportUnread, 15000);
+    const sub = AppState.addEventListener("change", (s) => { if (s === "active") fetchSupportUnread(); });
+    return () => { clearInterval(iv); sub.remove(); };
+  }, [fetchSupportUnread]);
+
   const handleAccept = async () => {
     stopBeep();
     if (!pendingJob) return;
@@ -1396,10 +1447,35 @@ export default function ArtisanDashboard({ artisan, token }: any) {
     setAlerts(prev => prev.filter(a => a.id !== `booking_${booking.booking_id}`));
   };
 
+  // After accepting a chat request: go offline and mark the artisan busy.
+  const goBusyAfterAccept = () => {
+    setOnline(false);
+    setActiveSnooze(null);
+    if (snoozeTimer.current) { clearTimeout(snoozeTimer.current); snoozeTimer.current = null; }
+    socketService.emitToggle(artisan.id, 0);
+    fetch(`${API}/artisan/availability`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ is_online: false }),
+    }).catch(() => {});
+    AsyncStorage.setItem("zuno_active_job", "chat").catch(() => {});
+  };
+
   const toggleOnline = async (val: boolean) => {
     if (val) {
-      const activeJob = await AsyncStorage.getItem("zuno_active_job").catch(() => null);
-      if (activeJob) { setShowActiveJobWarn(true); return; }
+         const activeJob = await AsyncStorage.getItem("zuno_active_job").catch(() => null);
+      if (activeJob) {
+        let stillBusy = true;
+        if (activeJob === "chat") {
+          try {
+            const r = await fetch(`${API}/chat-requests/artisan/jobs`, { headers: { Authorization: `Bearer ${token}` } });
+            const d = await r.json();
+            if (d.success && Array.isArray(d.jobs)) stillBusy = d.jobs.some((j: any) => j.status === "accepted");
+          } catch {}
+          if (!stillBusy) AsyncStorage.removeItem("zuno_active_job").catch(() => {});
+        }
+        if (stillBusy) { setShowActiveJobWarn(true); return; }
+      }
     }
     await _doToggleOnline(val);
   };
@@ -1691,9 +1767,10 @@ export default function ArtisanDashboard({ artisan, token }: any) {
           <View style={st.brandBar} />
         </View>
         <View style={{ flex: 1 }} />
-        <Press onPress={() => router.push("/support")} wrapStyle={{ marginRight: 10 }} style={st.helpBtn}>
+           <Press onPress={() => router.push("/support")} wrapStyle={{ marginRight: 10 }} style={st.helpBtn}>
           <Ionicons name="headset" size={18} color={C.orange} />
           <Text style={st.helpTxt}>Help</Text>
+          <UnreadBadge count={supportUnread} ring={C.bg} style={{ top: -13, right: -11 }} />
         </Press>
         <Press onPress={() => setShowMyAds(true)} wrapStyle={{ marginRight: 10 }} style={st.iconBtn}>
           <Ionicons name="megaphone-outline" size={20} color={C.text} />
@@ -1776,7 +1853,8 @@ export default function ArtisanDashboard({ artisan, token }: any) {
         requestId={chatReqId}
         token={token}
         onClose={() => setChatReqId(null)}
-        onAccepted={(convId) => {
+          onAccepted={(convId) => {
+          goBusyAfterAccept();
           setChatReqId(null);
           if (convId) router.push({ pathname: "/chat/[room]", params: { room: convId, socketRoom: convId, publicId: convId, customerName: "Customer" } });
         }}
@@ -1822,7 +1900,15 @@ export default function ArtisanDashboard({ artisan, token }: any) {
         <AskZunoBar />
 
         {/* 1 · ARTISAN PROFILE CARD — identity, invite, online toggle, status, plan */}
-        <View style={[st.block, st.card, st.profile]}>
+          <View style={[st.block, st.card, st.profile]}>
+          <View style={st.topActions}>
+            <Press onPress={() => setShowInviteEarn(true)} style={st.inviteBtn}>
+              <Ionicons name="people" size={15} color={C.orange} />
+              <Text style={st.inviteTxt} numberOfLines={1}>Invite Friends</Text>
+            </Press>
+            <OnlineToggle online={online} busy={togglingOnline} onPress={() => toggleOnline(!online)} />
+          </View>
+
           <View style={st.profileRow}>
             <View style={st.avatarRing}>
               <View style={st.avatar}>
@@ -1834,15 +1920,7 @@ export default function ArtisanDashboard({ artisan, token }: any) {
             </View>
 
             <View style={st.profileRight}>
-              <View style={st.actions}>
-                <Press onPress={() => setShowInviteEarn(true)} style={st.inviteBtn}>
-                  <Ionicons name="people" size={15} color={C.orange} />
-                  <Text style={st.inviteTxt} numberOfLines={1}>Invite Friends</Text>
-                </Press>
-                <OnlineToggle online={online} busy={togglingOnline} onPress={() => toggleOnline(!online)} />
-              </View>
-
-              <View style={st.idBlock}>
+                <View style={st.idBlock}>
                 <Text style={st.greet}>Good day,</Text>
                 <Text style={st.name} numberOfLines={1}>{artisan?.full_name || artisan?.name || "Artisan"}</Text>
                 <Text style={st.skill} numberOfLines={1}>{artisan?.category || artisan?.skill || "Technician"}</Text>
@@ -2023,12 +2101,12 @@ const st = StyleSheet.create({
   // profile card
   profile:      { padding: 14 },
   profileRow:   { flexDirection: "row", alignItems: "center", gap: 10 },
-  avatarRing:   { width: 62, height: 62, borderRadius: 31, borderWidth: 2, borderColor: C.orange, padding: 2 },
-  avatar:       { flex: 1, borderRadius: 30, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", overflow: "hidden" },
+  avatarRing:   { width: 76, height: 76, borderRadius: 38, borderWidth: 2, borderColor: C.orange, padding: 2 },
+  avatar:       { flex: 1, borderRadius: 36, backgroundColor: C.orange, alignItems: "center", justifyContent: "center", overflow: "hidden" },
   avatarImg:    { width: "100%", height: "100%" },
   avatarDot:    { position: "absolute", right: -1, bottom: 2, width: 15, height: 15, borderRadius: 8, borderWidth: 2.5, borderColor: C.surface },
   profileRight: { flex: 1, minWidth: 0 },
-  actions:      { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 },
+   topActions:   { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 14 },
   inviteBtn:    { flexDirection: "row", alignItems: "center", gap: 4, height: 36, paddingHorizontal: 8, borderRadius: 18, borderWidth: 1.5, borderColor: C.orange, backgroundColor: "rgba(255,107,0,0.08)" },
   inviteTxt:    { color: C.orange, fontSize: 12, fontWeight: "800" },
   toggle:       { width: 90, height: 36, borderRadius: 18, borderWidth: 1, justifyContent: "center", alignItems: "center" },
@@ -2036,7 +2114,7 @@ const st = StyleSheet.create({
   knob:         { width: 26, height: 26, borderRadius: 13, backgroundColor: "#fff" },
   knobOff:      { backgroundColor: "#9AA3B2" },
   toggleTxt:    { color: "#fff", fontSize: 12.5, fontWeight: "800" },
-  idBlock:      { marginTop: 8 },
+  idBlock:      { marginTop: 0 },
   greet:        { color: C.soft, fontSize: 12.5 },
   name:         { color: C.text, fontSize: 24, fontWeight: "800", marginTop: 1 },
   skill:        { color: C.orange, fontSize: 14, fontWeight: "700", marginTop: 1 },

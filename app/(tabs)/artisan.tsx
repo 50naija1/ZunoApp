@@ -104,6 +104,67 @@ export default function ArtisanScreen() {
   const [workPhotos,    setWorkPhotos]    = useState<any[]>([]);
   const [showRegPassword,   setShowRegPassword]   = useState(false);
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+    // ── Nationwide location (State → LGA → Town) from the Zuno backend ──
+  const OTHER_TOWN = "Other (type your area)";
+  const [ngStates,   setNgStates]   = useState<any[]>([]);
+  const [ngLgas,     setNgLgas]     = useState<any[]>([]);
+  const [ngTowns,    setNgTowns]    = useState<any[]>([]);
+  const [ngStateId,  setNgStateId]  = useState<number | null>(null);
+  const [ngLgaId,    setNgLgaId]    = useState<number | null>(null);
+  const [stateName,  setStateName]  = useState("");
+  const [townName,   setTownName]   = useState("");
+  const [townManual, setTownManual] = useState(false);
+  const [showState,  setShowState]  = useState(false);
+  const [showTown,   setShowTown]   = useState(false);
+  const [locLoading, setLocLoading] = useState("");
+  const [locError,   setLocError]   = useState("");
+
+  const loadNgStates = async () => {
+    setLocLoading("states"); setLocError("");
+    try {
+      const r = await fetch(`${API}/ng-locations/states`);
+      const d = await r.json();
+      if (!d.success) throw new Error("bad");
+      setNgStates(d.states || []);
+    } catch { setLocError("Could not load states. Check your internet, then tap State to retry."); }
+    setLocLoading("");
+  };
+  useEffect(() => { loadNgStates(); }, []);
+
+  const pickState = async (name: string) => {
+    const st = ngStates.find((x: any) => x.name === name);
+    if (!st) return;
+    setNgStateId(st.id); setStateName(name);
+    setNgLgaId(null); setNgLgas([]); setNgTowns([]);
+    setTownName(""); setTownManual(false);
+    setForm(f => ({ ...f, lga: "" }));
+    setLocLoading("lgas"); setLocError("");
+    try {
+      const r = await fetch(`${API}/ng-locations/states/${st.id}/lgas`);
+      const d = await r.json();
+      if (!d.success) throw new Error("bad");
+      setNgLgas(d.lgas || []);
+    } catch { setLocError("Could not load LGAs. Please choose the state again."); }
+    setLocLoading("");
+  };
+
+  const pickLga = async (name: string) => {
+    const l = ngLgas.find((x: any) => x.name === name);
+    if (!l) return;
+    setNgLgaId(l.id);
+    setForm(f => ({ ...f, lga: name }));
+    setTownName(""); setTownManual(false); setNgTowns([]);
+    try {
+      const r = await fetch(`${API}/ng-locations/lgas/${l.id}/communities`);
+      const d = await r.json();
+      if (d.success) setNgTowns(d.communities || []);
+    } catch {}
+  };
+
+  const pickTown = (name: string) => {
+    if (name === OTHER_TOWN) { setTownName(""); setTownManual(true); return; }
+    setTownName(name); setTownManual(false);
+  };
   const [showForgot,        setShowForgot]        = useState(false);
 
   if (artisanToken) {
@@ -112,7 +173,7 @@ export default function ArtisanScreen() {
 
   // ── Step 1 → Step 2 ──────────────────────────────────────────────────────
   const goToStep2 = () => {
-    if (!form.name || !form.phone || !form.email || !form.skill || !form.lga || !form.address || !form.experience || !form.password) {
+if (!form.name || !form.phone || !form.email || !form.skill || !ngStateId || !ngLgaId || !form.lga || !form.address|| !form.experience || !form.password) {
       setMessage("Please fill all required fields."); setMsgOk(false); return;
     }
     if (form.password.length < 6) {
@@ -209,6 +270,10 @@ export default function ArtisanScreen() {
         password:          form.password,
         category:          form.skill,
         lga:               form.lga,
+        ng_state_id:       ngStateId,
+        ng_lga_id:         ngLgaId,
+        community:         townName.trim() || null,
+        community_manual:  !!townName.trim() && townManual,
         address:           form.address,
         years_experience:  parseInt(form.experience, 10) || 0,
         profile_photo_b64: profilePhoto?.base64 || null,
@@ -235,6 +300,8 @@ export default function ArtisanScreen() {
         setProfilePhoto(null);
         setWorkPhotos([]);
         setForm({ name: "", phone: "", email: "", skill: "", lga: "", address: "", experience: "", password: "", referralCode: "" });
+        setNgStateId(null); setNgLgaId(null); setStateName("");
+        setNgLgas([]); setNgTowns([]); setTownName(""); setTownManual(false);
         setTermsAccepted(false);
       } else {
         setMessage(data.message || "Registration failed. Please try again.");
@@ -343,7 +410,9 @@ export default function ArtisanScreen() {
       <StatusBar barStyle="light-content" />
       <ForgotPasswordFlow visible={showForgot} onClose={() => setShowForgot(false)} />
       <SkillPickerModal visible={showSkill} categories={zunoCategories} onSelect={(v: string) => setForm({ ...form, skill: v })} onClose={() => setShowSkill(false)} />
-      <PickerModal visible={showLga}   items={zunoCities}   onSelect={(v: string) => setForm({ ...form, lga: v })}   onClose={() => setShowLga(false)} />
+     <PickerModal visible={showState} items={ngStates.map((x: any) => x.name)} onSelect={pickState} onClose={() => setShowState(false)} />
+      <PickerModal visible={showLga}   items={ngLgas.map((x: any) => x.name)}   onSelect={pickLga}   onClose={() => setShowLga(false)} />
+      <PickerModal visible={showTown}  items={[...ngTowns.map((x: any) => x.name), OTHER_TOWN]} onSelect={pickTown} onClose={() => setShowTown(false)} />
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -395,15 +464,46 @@ export default function ArtisanScreen() {
                           <Ionicons name="chevron-down" size={18} color="#888" />
                         </TouchableOpacity>
                       </View>
-                      <View style={{ width: 12 }} />
+                                           <View style={{ width: 12 }} />
                       <View style={{ flex: 1 }}>
-                        <Text style={s.fieldLabel}>YOUR LGA</Text>
-                        <TouchableOpacity style={s.dropdown} onPress={() => setShowLga(true)}>
-                          <Text style={form.lga ? s.dropVal : s.dropPh}>{form.lga || "Select LGA"}</Text>
+                        <Text style={s.fieldLabel}>SELECT STATE</Text>
+                        <TouchableOpacity style={s.dropdown} onPress={() => { if (!ngStates.length) loadNgStates(); setShowState(true); }}>
+                          <Text style={stateName ? s.dropVal : s.dropPh} numberOfLines={1}>{stateName || (locLoading === "states" ? "Loading..." : "Select state")}</Text>
                           <Ionicons name="chevron-down" size={18} color="#888" />
                         </TouchableOpacity>
                       </View>
                     </View>
+
+                    <Text style={s.fieldLabel}>SELECT LGA / AREA COUNCIL</Text>
+                    <TouchableOpacity style={[s.dropdown, !ngStateId && { opacity: 0.5 }]} disabled={!ngStateId || ngLgas.length === 0} onPress={() => setShowLga(true)}>
+                      <Text style={form.lga ? s.dropVal : s.dropPh}>{form.lga || (!ngStateId ? "Select state first" : locLoading === "lgas" ? "Loading LGAs..." : "Select LGA")}</Text>
+                      <Ionicons name="chevron-down" size={18} color="#888" />
+                    </TouchableOpacity>
+
+                    <Text style={s.fieldLabel}>SELECT TOWN / COMMUNITY (OPTIONAL)</Text>
+                    {ngTowns.length > 0 && !townManual ? (
+                      <TouchableOpacity style={s.dropdown} onPress={() => setShowTown(true)}>
+                        <Text style={townName ? s.dropVal : s.dropPh}>{townName || "Select town / community"}</Text>
+                        <Ionicons name="chevron-down" size={18} color="#888" />
+                      </TouchableOpacity>
+                    ) : (
+                      <>
+                        <TextInput
+                          style={[s.input, !ngLgaId && { opacity: 0.5 }]}
+                          editable={!!ngLgaId}
+                          placeholder="e.g. Lekki Phase 1"
+                          placeholderTextColor="#aaa"
+                          value={townName}
+                          onChangeText={v => { setTownName(v); setTownManual(true); }}
+                        />
+                        {ngTowns.length > 0 && (
+                          <TouchableOpacity onPress={() => { setTownManual(false); setTownName(""); }} style={{ marginTop: -8, marginBottom: 12 }}>
+                            <Text style={{ color: "#FF6B00", fontSize: 13, fontWeight: "700" }}>← Choose from list</Text>
+                          </TouchableOpacity>
+                        )}
+                      </>
+                    )}
+                    {!!locError && <Text style={[s.msg, { color: "#ef4444" }]}>{locError}</Text>}
 
                     {/* ── House Address ── */}
                     <Text style={s.fieldLabel}>HOUSE ADDRESS</Text>

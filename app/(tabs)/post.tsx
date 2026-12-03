@@ -9,6 +9,7 @@ import {
   Animated,
   Image,
   Keyboard,
+  Linking,
   Modal,
   Platform,
   ScrollView,
@@ -449,8 +450,73 @@ function CancelFindAnotherModal({
   );
 }
 
+// ─── Location picker (State / LGA / Neighborhood) ─────────────────────────────
+type NgItem = { id: number; name: string };
+
+function NgPickerModal({
+  visible, title, placeholder, items, selectedId, busy, serverSearch,
+  query, onQuery, topOption, emptyText, onClose, onSelect,
+}: {
+  visible: boolean; title: string; placeholder: string; items: NgItem[];
+  selectedId?: number | null; busy: boolean; serverSearch: boolean;
+  query: string; onQuery: (q: string) => void;
+  topOption?: { label: string; onPress: () => void };
+  emptyText: string; onClose: () => void; onSelect: (item: NgItem) => void;
+}) {
+  const q = query.trim().toLowerCase();
+  const shown = serverSearch || !q ? items : items.filter(x => x.name.toLowerCase().includes(q));
+  return (
+    <Modal visible={visible} animationType="slide" statusBarTranslucent onRequestClose={onClose}>
+      <View style={lp.modalRoot}>
+        <View style={lp.modalHeader}>
+          <Text style={lp.modalTitle}>{title}</Text>
+          <TouchableOpacity style={lp.modalClose} onPress={onClose} activeOpacity={0.7}>
+            <Ionicons name="close" size={22} color="#0a0a0a" />
+          </TouchableOpacity>
+        </View>
+        <View style={lp.searchWrap}>
+          <Ionicons name="search" size={20} color="#0a0a0a" />
+          <TextInput
+            style={lp.searchInput}
+            placeholder={placeholder}
+            placeholderTextColor="#6b6b6b"
+            value={query}
+            onChangeText={onQuery}
+            autoCorrect={false}
+            autoCapitalize="none"
+            autoFocus
+          />
+        </View>
+        <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 60 }}>
+          {!!topOption && (
+            <TouchableOpacity style={lp.itemAll} activeOpacity={0.7} onPress={topOption.onPress}>
+              <Text style={lp.itemAllTxt}>{topOption.label}</Text>
+            </TouchableOpacity>
+          )}
+          {busy ? (
+            <ActivityIndicator color="#f97316" style={{ marginTop: 30 }} />
+          ) : shown.length === 0 ? (
+            <Text style={lp.emptyTxt}>{emptyText}</Text>
+          ) : (
+            shown.map(it => (
+              <TouchableOpacity
+                key={it.id}
+                style={[lp.item, it.id === selectedId && lp.itemSel]}
+                activeOpacity={0.7}
+                onPress={() => onSelect(it)}
+              >
+                <Text style={[lp.itemTxt, it.id === selectedId && lp.itemTxtSel]}>{it.name}</Text>
+              </TouchableOpacity>
+            ))
+          )}
+        </ScrollView>
+      </View>
+    </Modal>
+  );
+}
+
 // ─── Main Screen ──────────────────────────────────────────────────────────────
-export default function PostJobScreen({ onClose, initialCategory }: { onClose?: () => void; initialCategory?: string } = {}) {
+export default function PostJobScreen({ onClose, initialCategory }: { onClose?: () => void; initialCategory?: string; initialCategorySlug?: string } = {}) {
   const router = useRouter();
   const params = useLocalSearchParams<{
     category?: string | string[];
@@ -476,6 +542,26 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   const [loading, setLoading] = useState(false);
   const [error,   setError]   = useState("");
 
+  // ── Location: State > LGA > Neighborhood ──
+  const [ngStates, setNgStates] = useState<NgItem[]>([]);
+  const [ngLgas, setNgLgas] = useState<NgItem[]>([]);
+  const [ngComms, setNgComms] = useState<NgItem[]>([]);
+  const [ngBusy, setNgBusy] = useState(false);
+  const [lgaLoading, setLgaLoading] = useState(false);
+  const [stateObj, setStateObj] = useState<NgItem | null>(null);
+  const [lgaObj, setLgaObj] = useState<NgItem | null>(null);
+  const [commObj, setCommObj] = useState<NgItem | null>(null);
+  const [areaLabel, setAreaLabel] = useState("");
+  const [locStatus, setLocStatus] = useState<"idle" | "detecting" | "ok" | "fallback">("idle");
+  const [locMsg, setLocMsg] = useState("");
+  const [locDenied, setLocDenied] = useState(false);
+  const [picker, setPicker] = useState<null | "state" | "lga" | "comm">(null);
+  const [pickerQ, setPickerQ] = useState("");
+  const detectSeq = useRef(0);
+  const commSeq = useRef(0);
+  const lgaSeq = useRef(0);
+  const locAskedRef = useRef(false);
+
   const [kbH, setKbH] = useState(0);
   useEffect(() => {
     const showEv = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
@@ -497,7 +583,7 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
     return arr;
   }, []);
 
-  const { categories: zunoCategories, cities: zunoCities, flatServices } = useZunoCatalog();
+  const { categories: zunoCategories, flatServices } = useZunoCatalog();
 
   const svcScrollRef       = useRef<ScrollView>(null);
   const svcCardYRef        = useRef<Record<string, number>>({});
@@ -700,6 +786,185 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
     };
   }, []);
 
+  // ── Location: load the 37 states ──
+  const loadStates = async () => {
+    try {
+      const r = await fetch(`${API}/ng-locations/states`);
+      const d = await r.json();
+      if (d?.success && Array.isArray(d.states)) {
+        setNgStates(d.states.map((x: any) => ({ id: x.id, name: x.name })));
+      }
+    } catch {}
+  };
+  useEffect(() => { loadStates(); }, []);
+
+  // ── Location: load the LGAs of one state ──
+  const loadLgas = async (stateId: number) => {
+    const seq = ++lgaSeq.current;
+    setLgaLoading(true);
+    try {
+      const r = await fetch(`${API}/ng-locations/states/${stateId}/lgas`);
+      const d = await r.json();
+      if (seq !== lgaSeq.current) return;
+      setNgLgas(d?.success && Array.isArray(d.lgas) ? d.lgas.map((x: any) => ({ id: x.id, name: x.name })) : []);
+    } catch {
+      if (seq === lgaSeq.current) setNgLgas([]);
+    }
+    if (seq === lgaSeq.current) setLgaLoading(false);
+  };
+
+  // ── Location: neighborhood search (runs while the neighborhood window is open) ──
+  useEffect(() => {
+    if (picker !== "comm" || !lgaObj) return;
+    const seq = ++commSeq.current;
+    setNgBusy(true);
+    const timer = setTimeout(async () => {
+      try {
+        const r = await fetch(`${API}/ng-locations/community-search?lga_id=${lgaObj.id}&q=${encodeURIComponent(pickerQ.trim())}&limit=30`);
+        const d = await r.json();
+        if (seq !== commSeq.current) return;
+        setNgComms(Array.isArray(d?.communities) ? d.communities.map((x: any) => ({ id: x.id, name: x.name })) : []);
+      } catch {
+        if (seq === commSeq.current) setNgComms([]);
+      }
+      if (seq === commSeq.current) setNgBusy(false);
+    }, pickerQ.trim() ? 250 : 0);
+    return () => clearTimeout(timer);
+  }, [picker, pickerQ, lgaObj?.id]);
+
+  // ── Location: get the phone's coordinates (asks permission at most once here) ──
+  const getCoords = async (): Promise<{ ok: true; lat: number; lng: number } | { ok: false; denied: boolean }> => {
+    try {
+      let perm = await Location.getForegroundPermissionsAsync();
+      if (!perm.granted && perm.canAskAgain && !locAskedRef.current) {
+        locAskedRef.current = true;
+        perm = await Location.requestForegroundPermissionsAsync();
+      }
+      if (!perm.granted) return { ok: false, denied: true };
+      if (gpsCoords) return { ok: true, lat: gpsCoords.lat, lng: gpsCoords.lng };
+      let pos: Location.LocationObject | null = await Promise.race([
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+        new Promise<null>(res => setTimeout(() => res(null), 10000)),
+      ]);
+      if (!pos) pos = await Location.getLastKnownPositionAsync({ maxAge: 600000 });
+      if (!pos) return { ok: false, denied: false };
+      setGpsCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+      return { ok: true, lat: pos.coords.latitude, lng: pos.coords.longitude };
+    } catch {
+      return { ok: false, denied: false };
+    }
+  };
+
+  // ── Location: detect the exact area for the chosen state ──
+  const detectLocationFor = async (st: NgItem) => {
+    const seq = ++detectSeq.current;
+    setLocStatus("detecting");
+    setLocMsg("");
+    setLocDenied(false);
+    const fallback = (msg: string, denied = false) => {
+      if (seq !== detectSeq.current) return;
+      setLocDenied(denied);
+      setLocMsg(msg);
+      setLocStatus("fallback");
+    };
+    try {
+      const c = await getCoords();
+      if (seq !== detectSeq.current) return;
+      if (!c.ok) {
+        fallback(
+          c.denied
+            ? "Location is turned off, so Zuno can't detect your area. Choose it below, or turn location on."
+            : "We couldn't detect your area. Please choose it below.",
+          c.denied
+        );
+        return;
+      }
+      const d: any = await Promise.race([
+        fetch(`${API}/ng-locations/resolve?lat=${c.lat}&lng=${c.lng}&state_id=${st.id}`).then(r => r.json()),
+        new Promise<null>(res => setTimeout(() => res(null), 12000)),
+      ]);
+      if (seq !== detectSeq.current) return;
+      if (d && d.success && d.matched && d.lga) {
+        setLgaObj({ id: d.lga.id, name: d.lga.name });
+        setCommObj(d.community ? { id: d.community.id, name: d.community.name } : null);
+        setAreaLabel(d.area_label || "");
+        setJob(prev => ({ ...prev, lga: d.lga.name }));
+        setLocStatus("ok");
+      } else if (d && d.reason === "state_mismatch") {
+        fallback(`Your phone shows a different state from ${st.name}. Please choose the local government below.`);
+      } else {
+        fallback("We couldn't detect your area. Please choose it below.");
+      }
+    } catch {
+      fallback("We couldn't detect your area. Please choose it below.");
+    }
+  };
+
+  const openPicker = (which: "state" | "lga" | "comm") => {
+    if (which === "lga" && !stateObj) return;
+    if (which === "comm" && !lgaObj) return;
+    setPickerQ("");
+    setError("");
+    if (which === "state" && ngStates.length === 0) loadStates();
+    if (which === "lga" && ngLgas.length === 0 && stateObj) loadLgas(stateObj.id);
+    if (which === "comm") setNgComms([]);
+    Keyboard.dismiss();
+    setPicker(which);
+  };
+
+  const pickState = (st: NgItem) => {
+    setPicker(null);
+    setPickerQ("");
+    setStateObj(st);
+    setLgaObj(null);
+    setCommObj(null);
+    setAreaLabel("");
+    setNgLgas([]);
+    setJob(prev => ({ ...prev, lga: "" }));
+    setError("");
+    loadLgas(st.id);
+    detectLocationFor(st);
+  };
+
+  const pickLga = (l: NgItem) => {
+    setPicker(null);
+    setPickerQ("");
+    setLgaObj(l);
+    setCommObj(null);
+    setAreaLabel("");
+    setJob(prev => ({ ...prev, lga: l.name }));
+    setError("");
+  };
+
+  const pickComm = (c: NgItem | null) => {
+    setPicker(null);
+    setPickerQ("");
+    setCommObj(c);
+    setAreaLabel("");
+  };
+
+  const changeLocation = () => {
+    detectSeq.current++;
+    setLocMsg("");
+    setLocDenied(false);
+    setLocStatus("fallback");
+  };
+
+  // The full address sent to the server: what the customer typed + area + LGA + state.
+  const buildLocation = () => {
+    const typed = (job.location || "").trim();
+    if (!lgaObj) return typed;
+    const parts = [typed, commObj?.name || areaLabel || "", lgaObj.name, stateObj?.name || ""];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of parts) {
+      const t = p.trim();
+      const k = t.toLowerCase();
+      if (t && !seen.has(k)) { seen.add(k); out.push(t); }
+    }
+    return out.join(", ");
+  };
+
   const clearAllTimers = () => {
     if (counterRef.current)    { clearInterval(counterRef.current);    counterRef.current    = null; }
     if (expiryRef.current)     { clearTimeout(expiryRef.current);      expiryRef.current     = null; }
@@ -778,8 +1043,9 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   };
   const validateStep1 = () => {
     if (!job.service)  { setError("Please select a service.");    return false; }
-    if (!job.location) { setError("Please enter your location."); return false; }
-    if (!job.lga)      { setError("Please select your LGA.");     return false; }
+    if (locStatus === "detecting") { setError("Detecting your location... one moment."); return false; }
+    if (!stateObj)     { setError("Please select your state.");   return false; }
+    if (!lgaObj || !job.lga) { setError("Please select your local government."); return false; }
     setError(""); return true;
   };
 
@@ -827,7 +1093,11 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           service: svc, category: svc,
-          location: job.location, lga: job.lga,
+          location: buildLocation(), lga: job.lga,
+          ng_state_id: stateObj?.id ?? null,
+          ng_lga_id: lgaObj?.id ?? null,
+          ng_community_id: commObj?.id ?? null,
+          community: commObj?.name || "",
           title: serviceOverride ? svc : (job.title || job.service),
           description: serviceOverride ? "" : job.description,
           budget: serviceOverride ? "0" : (job.budget || "0"),
@@ -872,7 +1142,7 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           category:       job.service,
-          location:       job.location,
+          location:       buildLocation(),
           lga:            job.lga,
           title:          job.title || job.service,
           description:    job.description,
@@ -998,7 +1268,7 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
       const res = await fetch(`${API}/chat-requests`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ artisan_id: a.id, idem_key: `cr_${a.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, service: job.service, location: job.location, lga: job.lga }),
+        body: JSON.stringify({ artisan_id: a.id, idem_key: `cr_${a.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, service: job.service, location: buildLocation(), lga: job.lga }),
       });
       const d = await res.json().catch(() => ({}));
       setDiscChatBusy(null);
@@ -1397,6 +1667,7 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
                 socketRef.current?.disconnect(); clearAllTimers();
                 setJobExpired(false); setPosted(false); setNotified(0);
                 setOnlineArtisans(0); setCountdown(600);
+                setLgaObj(null); setCommObj(null); setAreaLabel(""); setLocStatus("fallback"); setLocMsg("");
                 setJob({ ...job, lga: "" }); setError(""); setStep(1);
               }}>
               <Text style={exp.nearbyBtnTxt}>📍  Try a Nearby Area Instead</Text>
@@ -1773,7 +2044,7 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
   // ── MAIN FORM ─────────────────────────────────────────────────────────────
   const reviewRows: [string, string][] = [
     ["Service",   job.service  || "—"],
-    ["Location",  job.location || "—"],
+    ["Location",  buildLocation() || "—"],
     ["LGA",       job.lga      || "—"],
     ["Job Title", job.title    || "—"],
     ["Budget",    job.budget ? `₦${job.budget}` : "Open to offers"],
@@ -1895,20 +2166,88 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
               })}
             </View>
 
-            <Text style={s.fieldLabel}>YOUR LOCATION (STREET / AREA)</Text>
-            <TextInput style={s.whiteInput} placeholder="e.g. 15 Admiralty Way, Lekki Phase 1"
-              placeholderTextColor="#aaa" value={job.location}
-              onChangeText={v => { setJob({ ...job, location: v }); setError(""); }} />
-            <Text style={s.fieldLabel}>YOUR LGA</Text>
-            <View style={s.lgaGrid}>
-              {zunoCities.map((l, i) => (
-                <TouchableOpacity key={i}
-                  style={[s.lgaBtn, job.lga === l && s.lgaBtnActive]}
-                  onPress={() => { setJob({ ...job, lga: l }); setError(""); }}>
-                  <Text style={[s.lgaBtnTxt, job.lga === l && { color: "#fff", fontWeight: "700" }]}>{l}</Text>
+            <Text style={s.fieldLabel}>STATE</Text>
+            <TouchableOpacity style={lp.box} activeOpacity={0.8} onPress={() => openPicker("state")}>
+              <Text style={[lp.boxTxt, !stateObj && lp.boxPh]} numberOfLines={1}>{stateObj ? stateObj.name : "Select state"}</Text>
+              <Ionicons name="chevron-down" size={20} color="#0a0a0a" />
+            </TouchableOpacity>
+
+            {!stateObj && (
+              <View style={lp.noteBox}>
+                <Ionicons name="location" size={20} color="#f97316" />
+                <Text style={lp.noteTxt}>Select your state and Zuno will detect your exact area automatically.</Text>
+              </View>
+            )}
+
+            {locStatus === "detecting" && (
+              <View style={lp.card}>
+                <ActivityIndicator color="#f97316" />
+                <Text style={lp.cardLoad}>Detecting your location...</Text>
+              </View>
+            )}
+
+            {locStatus === "ok" && !!lgaObj && (
+              <>
+                <View style={lp.card}>
+                  <View style={lp.pin}><Ionicons name="location" size={28} color="#f97316" /></View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={lp.cardTitle}>Location detected</Text>
+                    {!!(commObj?.name || areaLabel) && (
+                      <Text style={lp.cardRow}>📍 {commObj?.name || areaLabel}, {stateObj?.name}</Text>
+                    )}
+                    <Text style={lp.cardRow}>🏢 {lgaObj.name} LGA</Text>
+                  </View>
+                </View>
+                <TouchableOpacity onPress={changeLocation} activeOpacity={0.7}>
+                  <Text style={lp.change}>Change location</Text>
                 </TouchableOpacity>
-              ))}
-            </View>
+              </>
+            )}
+
+            {locStatus === "fallback" && !!stateObj && (
+              <>
+                {!!locMsg && (
+                  <View style={lp.msgBox}>
+                    <Text style={lp.msgTxt}>{locMsg}</Text>
+                    {locDenied && (
+                      <TouchableOpacity onPress={() => Linking.openSettings().catch(() => {})} style={{ marginTop: 8 }}>
+                        <Text style={lp.change}>Open settings</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                )}
+                <Text style={s.fieldLabel}>LOCAL GOVERNMENT (LGA)</Text>
+                <TouchableOpacity style={lp.box} activeOpacity={0.8} onPress={() => openPicker("lga")}>
+                  <Text style={[lp.boxTxt, !lgaObj && lp.boxPh]} numberOfLines={1}>{lgaObj ? lgaObj.name : "Select local government"}</Text>
+                  <Ionicons name="chevron-down" size={20} color="#0a0a0a" />
+                </TouchableOpacity>
+                <Text style={s.fieldLabel}>NEIGHBORHOOD (OPTIONAL)</Text>
+                <TouchableOpacity style={[lp.box, !lgaObj && lp.boxLocked]} activeOpacity={0.8} onPress={() => openPicker("comm")}>
+                  <Text style={[lp.boxTxt, !commObj && lp.boxPh]} numberOfLines={1}>
+                    {commObj ? commObj.name : lgaObj ? `All areas in ${lgaObj.name}` : "Select local government first"}
+                  </Text>
+                  <Ionicons name="chevron-down" size={20} color="#0a0a0a" />
+                </TouchableOpacity>
+                <Text style={lp.hintTxt}>Pick only your LGA to reach every artisan in it, or add a neighborhood for a specific area (e.g. Lekki Phase I).</Text>
+              </>
+            )}
+
+            <NgPickerModal
+              visible={picker !== null}
+              title={picker === "state" ? "Select state" : picker === "lga" ? "Select local government" : "Select neighborhood"}
+              placeholder={picker === "state" ? "Search state" : picker === "lga" ? "Search local government" : "Search neighborhood"}
+              items={picker === "state" ? ngStates : picker === "lga" ? ngLgas : ngComms}
+              selectedId={picker === "state" ? stateObj?.id : picker === "lga" ? lgaObj?.id : commObj?.id}
+              busy={picker === "state" ? ngStates.length === 0 : picker === "lga" ? lgaLoading : ngBusy}
+              serverSearch={picker === "comm"}
+              query={pickerQ}
+              onQuery={setPickerQ}
+              topOption={picker === "comm" && lgaObj ? { label: `All areas in ${lgaObj.name}`, onPress: () => pickComm(null) } : undefined}
+              emptyText={picker === "comm" ? `No neighborhood found. You can skip this and artisans across ${lgaObj?.name || "your LGA"} will be alerted.` : "No match. Check the spelling."}
+              onClose={() => { setPicker(null); setPickerQ(""); }}
+              onSelect={(it) => { if (picker === "state") pickState(it); else if (picker === "lga") pickLga(it); else pickComm(it); }}
+            />
+
             {!!error && <Text style={s.errorTxt}>{error}</Text>}
             <TouchableOpacity style={s.btnOrange} onPress={() => { if (validateStep1()) setStep(2); }}>
               <Text style={s.btnOrangeTxt}>Continue →</Text>
@@ -1928,6 +2267,9 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
             <TextInput style={[s.whiteInput, { height: 100, textAlignVertical: "top" }]}
               placeholder="Any extra details for the artisan..." placeholderTextColor="#aaa" multiline
               value={job.description} onChangeText={v => setJob({ ...job, description: v })} />
+            <Text style={s.fieldLabel}>HOUSE NUMBER OR LANDMARK (OPTIONAL)</Text>
+            <TextInput style={s.whiteInput} placeholder="e.g. 15 Admiralty Way, near the gate" placeholderTextColor="#aaa"
+              value={job.location} onChangeText={v => setJob({ ...job, location: v })} />
             <Text style={s.fieldLabel}>YOUR BUDGET</Text>
             <View style={s.budgetRow}>
               <Text style={s.nairaSign}>₦</Text>
@@ -2112,6 +2454,38 @@ export default function PostJobScreen({ onClose, initialCategory }: { onClose?: 
     </View>
   );
 }
+
+// ─── Location picker styles ───────────────────────────────────────────────────
+const lp = StyleSheet.create({
+  box:         { flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#fff", borderRadius: 12, paddingHorizontal: 15, paddingVertical: 16, marginBottom: 16, borderWidth: 2, borderColor: "rgba(249,115,22,0.45)" },
+  boxLocked:   { opacity: 0.55 },
+  boxTxt:      { flex: 1, color: "#0a0a0a", fontSize: 16, fontWeight: "800", marginRight: 8 },
+  boxPh:       { color: "#6b6b6b", fontWeight: "700" },
+  noteBox:     { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: "rgba(249,115,22,0.10)", borderRadius: 12, padding: 14, marginBottom: 18, borderWidth: 1, borderColor: "rgba(249,115,22,0.35)" },
+  noteTxt:     { flex: 1, color: "#fff", fontSize: 13.5, fontWeight: "700", lineHeight: 19 },
+  card:        { flexDirection: "row", alignItems: "center", gap: 14, backgroundColor: "#141414", borderRadius: 16, padding: 16, marginBottom: 10, borderWidth: 1.5, borderColor: "rgba(249,115,22,0.6)" },
+  pin:         { width: 52, height: 52, borderRadius: 26, backgroundColor: "rgba(249,115,22,0.12)", alignItems: "center", justifyContent: "center" },
+  cardLoad:    { color: "#fff", fontSize: 15, fontWeight: "700", marginLeft: 12 },
+  cardTitle:   { color: "#fff", fontSize: 17, fontWeight: "900", marginBottom: 6 },
+  cardRow:     { color: "#fff", fontSize: 15, fontWeight: "600", marginTop: 3 },
+  change:      { color: "#f97316", fontSize: 15, fontWeight: "800", textDecorationLine: "underline", marginBottom: 18, paddingVertical: 4, alignSelf: "flex-start" },
+  msgBox:      { backgroundColor: "rgba(249,115,22,0.10)", borderRadius: 12, padding: 14, marginBottom: 16, borderWidth: 1, borderColor: "rgba(249,115,22,0.35)" },
+  msgTxt:      { color: "#fff", fontSize: 13.5, fontWeight: "600", lineHeight: 20 },
+  hintTxt:     { color: "#aaa", fontSize: 12.5, lineHeight: 18, marginTop: -8, marginBottom: 18 },
+  modalRoot:   { flex: 1, backgroundColor: "#fff", paddingTop: Platform.OS === "android" ? (StatusBar.currentHeight || 24) + 10 : 54 },
+  modalHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 18, paddingBottom: 12 },
+  modalTitle:  { color: "#0a0a0a", fontSize: 20, fontWeight: "900" },
+  modalClose:  { width: 38, height: 38, borderRadius: 19, backgroundColor: "#f0f0f0", alignItems: "center", justifyContent: "center" },
+  searchWrap:  { flexDirection: "row", alignItems: "center", gap: 10, marginHorizontal: 18, marginBottom: 8, paddingHorizontal: 14, borderRadius: 14, borderWidth: 2, borderColor: "#f97316", backgroundColor: "#fff" },
+  searchInput: { flex: 1, color: "#0a0a0a", fontSize: 16, fontWeight: "700", paddingVertical: 13 },
+  item:        { paddingHorizontal: 22, paddingVertical: 16, borderBottomWidth: 1, borderBottomColor: "#eee" },
+  itemSel:     { backgroundColor: "#fff1ea" },
+  itemTxt:     { color: "#0a0a0a", fontSize: 16, fontWeight: "700" },
+  itemTxtSel:  { color: "#c93d00", fontWeight: "900" },
+  itemAll:     { paddingHorizontal: 22, paddingVertical: 16, borderBottomWidth: 2, borderBottomColor: "#e2e2e2", backgroundColor: "#fafafa" },
+  itemAllTxt:  { color: "#0a0a0a", fontSize: 16, fontWeight: "900" },
+  emptyTxt:    { color: "#333", fontSize: 14, fontWeight: "600", lineHeight: 21, padding: 22 },
+});
 
 // ─── Payment Safety Styles
 

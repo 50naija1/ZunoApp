@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  AppState,
   BackHandler,
   Dimensions,
   Image,
@@ -670,6 +671,25 @@ const [scheduledLoading, setScheduledLoading] = useState(true);
     } catch {}
   }, []);
 
+    const [supportUnread, setSupportUnread] = useState(0);
+  const fetchSupportUnread = useCallback(async (token: string) => {
+    try {
+      const res = await fetch(`${API}/guest/support-unread`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (data?.success) setSupportUnread(Math.max(0, Number(data.unread) || 0));
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    fetchSupportUnread(sessionToken);
+    const iv = setInterval(() => fetchSupportUnread(sessionToken), 15000);
+    const sub = AppState.addEventListener("change", (s) => { if (s === "active") fetchSupportUnread(sessionToken); });
+    return () => { clearInterval(iv); sub.remove(); };
+  }, [sessionToken, fetchSupportUnread]);
+
+  useFocusEffect(useCallback(() => { if (sessionToken) fetchSupportUnread(sessionToken); }, [sessionToken, fetchSupportUnread]));
+
     const fetchScheduledJobs = useCallback(async (token: string) => {
     try {
       const res = await fetch(`${API}/guest/scheduled-jobs`, {
@@ -990,7 +1010,8 @@ const openPostJobPlain = useCallback(() => openPostJob(), [openPostJob]);
             pendingRating={rating.current ? null : (rating.pendingItems[0] || null)}
             onOpenRating={rating.openItem}
              onOpenRatingSummary={() => goTab("profile")}
-            onOpenSupport={() => router.push("/support-chat")}
+             onOpenSupport={() => router.push("/support-chat")}
+            supportUnread={supportUnread}    onOpenSupport={() => router.push("/support-chat")}
             activeArtisan={activeArtisan}
             onTrack={() => router.push({ pathname: "/track", params: { job_id: String(activeArtisan?.job_id) } } as any)}
           />
@@ -1216,6 +1237,38 @@ const openPostJobPlain = useCallback(() => openPostJob(), [openPostJob]);
 }
 // ─────────────────────────────────────────────────────────────────────────────
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+// UnreadBadge: big, bold, pulsing red count badge. Shows 1, 2, 3 ... 99+.
+function UnreadBadge({ count, ring, style, size = 26 }: { count: number; ring: string; style?: any; size?: number }) {
+  const pulse = useRef(new Animated.Value(0)).current;
+  const on = count > 0;
+  useEffect(() => {
+    if (!on) { pulse.setValue(0); return; }
+    const loop = Animated.loop(Animated.timing(pulse, { toValue: 1, duration: 1100, useNativeDriver: true }));
+    loop.start();
+    return () => loop.stop();
+  }, [on]);
+  if (!on) return null;
+  const label = count > 99 ? "99+" : String(count);
+  return (
+    <View pointerEvents="none" style={[{ position: "absolute", alignItems: "center", justifyContent: "center", zIndex: 10 }, style]}>
+      <Animated.View
+        style={{
+          position: "absolute", width: size, height: size, borderRadius: size / 2, backgroundColor: "#EF4444",
+          opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.55, 0] }),
+          transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 2] }) }],
+        }}
+      />
+      <View
+        style={{
+          minWidth: size, height: size, borderRadius: size / 2, paddingHorizontal: label.length > 1 ? 7 : 0,
+          backgroundColor: "#EF4444", alignItems: "center", justifyContent: "center", borderWidth: 2.5, borderColor: ring,
+        }}>
+        <Text style={{ color: "#fff", fontSize: size * 0.58, fontWeight: "900", includeFontPadding: false }}>{label}</Text>
+      </View>
+    </View>
+  );
+}
 
 function timeOfDay() {
   const h = new Date().getHours();
@@ -1530,7 +1583,7 @@ const NavItem = memo(function NavItem({ C, styles, icon, label, active, highligh
 const HomeTab = memo(function HomeTab({
   C, styles, firstName, locationLabel, locationState, onLocationPress,
   quickItems, onOpenSearch, onlineArtisans, popularServices, onOpenBrowse, onPickService, onOpenPostJob, onOpenScheduled, onSeeAllQuick, scheduledJob, activeArtisan, onTrack,
-  ratingSummary, profilePhoto, pendingRating, onOpenRating, onOpenRatingSummary, onOpenSupport,
+  ratingSummary, profilePhoto, pendingRating, onOpenRating, onOpenRatingSummary, onOpenSupport, supportUnread,
 }: any) {
   const { width } = useWindowDimensions();
   const gridGap = 10;
@@ -1546,9 +1599,10 @@ const HomeTab = memo(function HomeTab({
           style={styles.home.helpWrap}
           accessibilityRole="button"
           accessibilityLabel="Help. Contact customer care">
-          <View style={styles.home.helpCircle}>
+           <View style={styles.home.helpCircle}>
             <Ionicons name="headset" size={22} color={C.orange} />
           </View>
+          <UnreadBadge count={supportUnread} ring={C.bg} style={{ top: -8, right: -10 }} />
           <Text style={styles.home.helpTxt}>Help</Text>
         </TouchableOpacity>
         <Text style={styles.home.greetTxt} numberOfLines={2}>
@@ -2322,8 +2376,13 @@ function HistoryTab({ C, styles, sessionToken }: any) {
             </View>
           )}
 
-          <Text style={styles.hs.sectionLabel}>Service Categories</Text>
-          {summary.total_spent === 0 ? (
+           <Text style={styles.hs.sectionLabel}>Service Categories</Text>
+          {summary.total_spent === 0 && (summary.categories || []).length > 0 && (
+            <Text style={{ color: C.amber, fontSize: 12, marginBottom: 10 }}>
+              Some jobs have no price yet. Open one and tap Add Manual Amount.
+            </Text>
+          )}
+            {(summary.categories || []).length === 0 ? (
             <View style={styles.hs.emptyBox}>
               <Ionicons name="file-tray-outline" size={30} color={C.grey2} />
               <Text style={styles.hs.emptyBoxTitle}>No spending recorded for this month.</Text>

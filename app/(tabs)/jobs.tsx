@@ -60,8 +60,9 @@ type TabKey = "active" | "completed" | "cancelled";
 // ─── Complete Job Modal ───────────────────────────────────────────────────────
 function CompleteJobModal({ visible, jobTitle, onConfirm, onCancel }: {
   visible: boolean; jobTitle: string;
-  onConfirm: () => void; onCancel: () => void;
+  onConfirm: (amount: string) => void; onCancel: () => void;
 }) {
+  const [amount, setAmount] = useState("");
   const scaleAnim = useRef(new Animated.Value(0.9)).current;
 
   useEffect(() => {
@@ -83,7 +84,15 @@ function CompleteJobModal({ visible, jobTitle, onConfirm, onCancel }: {
           <Text style={m.sub}>
             This will notify the customer that <Text style={{ color: "#fff", fontWeight: "700" }}>{jobTitle}</Text> is done and prompt them to leave a review.{"\n\n"}Make sure the work is fully finished before confirming.
           </Text>
-          <TouchableOpacity style={m.confirmBtn} onPress={onConfirm} activeOpacity={0.85}>
+             <TextInput
+            value={amount}
+            onChangeText={t => setAmount(t.replace(/[^0-9]/g, ""))}
+            keyboardType="numeric"
+            placeholder="Final price in ₦ (optional)"
+            placeholderTextColor="#666"
+            style={{ width: "100%", backgroundColor: "#111", borderRadius: 12, borderWidth: 1, borderColor: "#333", color: "#fff", fontSize: 15, padding: 14, marginBottom: 14 }}
+          />
+          <TouchableOpacity style={m.confirmBtn} onPress={() => { onConfirm(amount); setAmount(""); }} activeOpacity={0.85}>
             <Text style={m.confirmBtnTxt}>✅ Yes, Job is Complete</Text>
           </TouchableOpacity>
           <TouchableOpacity style={m.cancelBtn} onPress={onCancel} activeOpacity={0.85}>
@@ -506,7 +515,7 @@ export default function JobsScreen() {
     setCompleteModal({ visible: true, jobId, jobTitle });
   };
 
-  const confirmComplete = async () => {
+  const confirmComplete = async (amount: string = "") => {
     const { jobId } = completeModal;
     setCompleteModal(p => ({ ...p, visible: false }));
     setCompleting(jobId);
@@ -515,7 +524,7 @@ export default function JobsScreen() {
       const res  = await fetch(isChat ? `${API}/chat-requests/job/${jobId}/complete` : `${API}/jobs/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${artisanToken}` },
-        body: JSON.stringify({ job_id: jobId, artisan_id: artisanData?.id }),
+        body: JSON.stringify({ job_id: jobId, artisan_id: artisanData?.id, amount: Number(amount) > 0 ? Number(amount) : undefined }),
       });
       const data = await res.json().catch(() => ({} as any));
       if (res.ok && data.success) {
